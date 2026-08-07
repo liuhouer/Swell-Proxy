@@ -933,6 +933,23 @@ namespace AnywhereWinUI.Services
             await Task.CompletedTask;
         }
 
+        public async Task ExportBackupToStreamAsync(Stream outputStream)
+        {
+            try
+            {
+                using var zip = new System.IO.Compression.ZipArchive(outputStream, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true);
+                if (File.Exists(ConfigPath))
+                {
+                    zip.CreateEntryFromFile(ConfigPath, "nodes_config.json");
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new Exception($"备份生成失败: {ex.Message}", ex);
+            }
+            await Task.CompletedTask;
+        }
+
         public async Task ImportBackupAsync(string zipPath)
         {
             try

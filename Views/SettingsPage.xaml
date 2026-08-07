@@ -776,22 +776,24 @@
                                 BorderThickness="1"
                                 CornerRadius="8"
                                 Padding="16,16">
-                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="16">
                                 <StackPanel Spacing="4" VerticalAlignment="Center">
                                     <TextBlock Text="混合代理端口 (SOCKS5 &amp; HTTP)" FontSize="14" Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
-                                    <TextBlock Text="sing-box 在本机监听的混合代理端口，SOCKS5 和 HTTP 共用同一端口。修改后将自动重启代理内核生效（范围 1024–65535）" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                    <TextBlock Text="sing-box 在本机监听的混合代理端口，SOCKS5 和 HTTP 共用同一端口。点击保存后将自动重启代理内核生效（范围 1024–65535）" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
                                 </StackPanel>
-                                <NumberBox x:Name="MixedPortInput"
-                                           Grid.Column="1"
-                                           Width="110"
-                                           Minimum="1024"
-                                           Maximum="65535"
-                                           SpinButtonPlacementMode="Inline"
-                                           SmallChange="1"
-                                           LargeChange="100"
-                                           PlaceholderText="2080"
-                                           Value="{x:Bind ViewModel.MixedPort, Mode=TwoWay}"
-                                           VerticalAlignment="Center"/>
+                                <TextBox x:Name="MixedPortInput"
+                                         Grid.Column="1"
+                                         Width="110"
+                                         InputScope="Number"
+                                         MaxLength="5"
+                                         PlaceholderText="1081"
+                                         Text="{x:Bind ViewModel.MixedPortText, Mode=TwoWay}"
+                                         VerticalAlignment="Center"/>
+                                <Button Grid.Column="2"
+                                        Content="保存"
+                                        Command="{x:Bind ViewModel.SaveMixedPortCommand}"
+                                        Style="{ThemeResource AccentButtonStyle}"
+                                        VerticalAlignment="Center"/>
                             </Grid>
                         </Border>
 
@@ -848,6 +850,44 @@
                                         <TextBlock Text="⚠️ 此操作将完全覆盖当前所有的节点和参数，建议先做备份" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                     <Button x:Name="ImportBackupButton" Grid.Column="1" Content="导入恢复" Click="ImportBackupButton_Click" Style="{StaticResource AccentButtonStyle}" Padding="12,5" CornerRadius="4" VerticalAlignment="Center"/>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <TextBlock Text="WebDAV 远程备份" FontSize="14" FontWeight="Medium" Margin="0,8,0,0" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+
+                        <Border Background="Transparent"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8">
+                            <StackPanel Spacing="12" Padding="16,16">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="WebDAV 服务器地址" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBox x:Name="WebDavUrlInput" Text="{x:Bind ViewModel.WebDavUrl, Mode=TwoWay}" PlaceholderText="https://dav.example.com" CornerRadius="4" />
+                                </StackPanel>
+
+                                <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
+                                    <StackPanel Spacing="4" Grid.Column="0">
+                                        <TextBlock Text="用户名" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBox x:Name="WebDavUsernameInput" Text="{x:Bind ViewModel.WebDavUsername, Mode=TwoWay}" PlaceholderText="user" CornerRadius="4" />
+                                    </StackPanel>
+                                    <StackPanel Spacing="4" Grid.Column="1">
+                                        <TextBlock Text="密码" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <PasswordBox x:Name="WebDavPasswordInput" PlaceholderText="password" CornerRadius="4" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="远程目录路径" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBox x:Name="WebDavPathInput" Text="{x:Bind ViewModel.WebDavPath, Mode=TwoWay}" PlaceholderText="/SwellProxy" CornerRadius="4" />
+                                </StackPanel>
+
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                    <TextBlock Text="将当前配置备份上传至 WebDAV 服务器，或从服务器下载历史备份进行恢复" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8" Grid.Column="1">
+                                        <Button x:Name="WebDavBackupButton" Content="备份到 WebDAV" Click="WebDavBackupButton_Click" Padding="12,5" CornerRadius="4" />
+                                        <Button x:Name="WebDavRestoreButton" Content="从 WebDAV 恢复" Click="WebDavRestoreButton_Click" Padding="12,5" CornerRadius="4" Style="{StaticResource AccentButtonStyle}" />
+                                    </StackPanel>
                                 </Grid>
                             </StackPanel>
                         </Border>

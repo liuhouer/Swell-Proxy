@@ -77,7 +77,10 @@ namespace AnywhereWinUI.ViewModels
         private bool _autoStart;
 
         [ObservableProperty]
-        private int _mixedPort = 2080;
+        private int _mixedPort = 1081;
+
+        [ObservableProperty]
+        private string _mixedPortText = "1081";
 
         [ObservableProperty]
         private bool _allowLanAccess;
@@ -126,6 +129,19 @@ namespace AnywhereWinUI.ViewModels
         [ObservableProperty]
         private bool _tailscaleAdvertiseExitNode;
 
+        // ── WebDAV Backup Endpoint ───────────────────────────────────────────
+        [ObservableProperty]
+        private string _webDavUrl = string.Empty;
+
+        [ObservableProperty]
+        private string _webDavUsername = string.Empty;
+
+        [ObservableProperty]
+        private string _webDavPassword = string.Empty;
+
+        [ObservableProperty]
+        private string _webDavPath = "/SwellProxy";
+
         public SettingsViewModel()
         {
             LoadSettings();
@@ -168,11 +184,18 @@ namespace AnywhereWinUI.ViewModels
             _tailscaleExitNode = AppSession.Instance.TailscaleExitNode;
             _tailscaleAdvertiseExitNode = AppSession.Instance.TailscaleAdvertiseExitNode;
 
+            // WebDAV
+            _webDavUrl = AppSession.Instance.WebDavUrl;
+            _webDavUsername = AppSession.Instance.WebDavUsername;
+            _webDavPassword = AppSession.Instance.WebDavPassword;
+            _webDavPath = AppSession.Instance.WebDavPath;
+
             try
             {
                 _isLoading = true;
                 AutoStart = AutostartManager.IsAutostartEnabled();
                 MixedPort = AppSession.Instance.MixedPort;
+                MixedPortText = AppSession.Instance.MixedPort.ToString();
                 AllowLanAccess = AppSession.Instance.AllowLanAccess;
                 UpdateLanProxyEndpoint();
             }
@@ -337,6 +360,28 @@ namespace AnywhereWinUI.ViewModels
             _ = TriggerCoreRestartIfNeeded();
         }
 
+        partial void OnMixedPortTextChanged(string value)
+        {
+            if (_isLoading) return;
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                MixedPortText = MixedPort.ToString();
+            }
+        }
+
+        [RelayCommand]
+        private void SaveMixedPort()
+        {
+            if (int.TryParse(MixedPortText, out var port) && port >= 1024 && port <= 65535)
+            {
+                MixedPort = port;
+            }
+            else
+            {
+                MixedPortText = MixedPort.ToString();
+            }
+        }
+
         // ── Tailscale Change Handlers ─────────────────────────────────────────
         partial void OnAllowLanAccessChanged(bool value)
         {
@@ -447,6 +492,31 @@ namespace AnywhereWinUI.ViewModels
         {
             AppSession.Instance.TailscaleAdvertiseExitNode = value;
             Helpers.LocalSettingsHelper.SetValue("tailscaleAdvertiseExitNode", value);
+        }
+
+        // ── WebDAV Change Handlers ────────────────────────────────────────────
+        partial void OnWebDavUrlChanged(string value)
+        {
+            AppSession.Instance.WebDavUrl = value;
+            Helpers.LocalSettingsHelper.SetValue("webDavUrl", value);
+        }
+
+        partial void OnWebDavUsernameChanged(string value)
+        {
+            AppSession.Instance.WebDavUsername = value;
+            Helpers.LocalSettingsHelper.SetValue("webDavUsername", value);
+        }
+
+        partial void OnWebDavPasswordChanged(string value)
+        {
+            AppSession.Instance.WebDavPassword = value;
+            Helpers.LocalSettingsHelper.SetValue("webDavPassword", value);
+        }
+
+        partial void OnWebDavPathChanged(string value)
+        {
+            AppSession.Instance.WebDavPath = value;
+            Helpers.LocalSettingsHelper.SetValue("webDavPath", value);
         }
 
         private async Task TriggerCoreRestartIfNeeded()

@@ -99,6 +99,10 @@ namespace AnywhereWinUI.Views
 
             // 3. Initialize Core version text
             SingboxVersionText.Text = $"当前版本: {GetLocalSingboxVersionText()}";
+
+            // 4. WebDAV password box init (PasswordBox doesn't support x:Bind)
+            if (WebDavPasswordInput != null)
+                WebDavPasswordInput.Password = ViewModel.WebDavPassword;
         }
 
         private void CategoriesListView_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -306,6 +310,234 @@ namespace AnywhereWinUI.Views
                     ImportBackupButton.Content = "导入恢复";
                 }
             }
+        }
+
+        // ── WebDAV Backup Handlers ─────────────────────────────────────────
+
+        private void SyncWebDavPassword()
+        {
+            if (WebDavPasswordInput != null)
+                ViewModel.WebDavPassword = WebDavPasswordInput.Password;
+        }
+
+        private async void WebDavBackupButton_Click(object sender, RoutedEventArgs e)
+        {
+            SyncWebDavPassword();
+            if (string.IsNullOrWhiteSpace(ViewModel.WebDavUrl))
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = "配置不完整",
+                    Content = "请先填写 WebDAV 服务器地址。",
+                    CloseButtonText = "确定",
+                    XamlRoot = this.XamlRoot
+                };
+                await dialog.WithAppTheme().ShowAsync();
+                return;
+            }
+
+            WebDavBackupButton.IsEnabled = false;
+            WebDavBackupButton.Content = "上传中...";
+
+            try
+            {
+                await Services.WebDavBackupService.UploadBackupAsync(
+                    ViewModel.WebDavUrl,
+                    ViewModel.WebDavUsername,
+                    ViewModel.WebDavPassword,
+                    ViewModel.WebDavPath);
+
+                var dialog = new ContentDialog
+                {
+                    Title = "远程备份成功",
+                    Content = "配置已成功上传至 WebDAV 服务器。",
+                    CloseButtonText = "确定",
+                    XamlRoot = this.XamlRoot
+                };
+                await dialog.WithAppTheme().ShowAsync();
+            }
+            catch (Exception ex)
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = "远程备份失败",
+                    Content = $"上传失败: {ex.Message}",
+                    CloseButtonText = "确定",
+                    XamlRoot = this.XamlRoot
+                };
+                await dialog.WithAppTheme().ShowAsync();
+            }
+            finally
+            {
+                WebDavBackupButton.IsEnabled = true;
+                WebDavBackupButton.Content = "备份到 WebDAV";
+            }
+        }
+
+        private async void WebDavRestoreButton_Click(object sender, RoutedEventArgs e)
+        {
+            SyncWebDavPassword();
+            if (string.IsNullOrWhiteSpace(ViewModel.WebDavUrl))
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = "配置不完整",
+                    Content = "请先填写 WebDAV 服务器地址。",
+                    CloseButtonText = "确定",
+                    XamlRoot = this.XamlRoot
+                };
+                await dialog.WithAppTheme().ShowAsync();
+                return;
+            }
+
+            WebDavRestoreButton.IsEnabled = false;
+            WebDavRestoreButton.Content = "获取中...";
+
+            List<Services.WebDavBackupItem>? backups = null;
+            try
+            {
+                backups = await Services.WebDavBackupService.ListBackupsAsync(
+                    ViewModel.WebDavUrl,
+                    ViewModel.WebDavUsername,
+                    ViewModel.WebDavPassword,
+                    ViewModel.WebDavPath);
+            }
+            catch (Exception ex)
+            {
+                var errDialog = new ContentDialog
+                {
+                    Title = "获取备份列表失败",
+                    Content = $"无法列出远程备份: {ex.Message}",
+                    CloseButtonText = "确定",
+                    XamlRoot = this.XamlRoot
+                };
+                await errDialog.WithAppTheme().ShowAsync();
+                WebDavRestoreButton.IsEnabled = true;
+                WebDavRestoreButton.Content = "从 WebDAV 恢复";
+                return;
+            }
+
+            if (backups == null || backups.Count == 0)
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = "无远程备份",
+                    Content = "WebDAV 服务器上未找到任何 Swell Proxy 备份文件。",
+                    CloseButtonText = "确定",
+                    XamlRoot = this.XamlRoot
+                };
+                await dialog.WithAppTheme().ShowAsync();
+                WebDavRestoreButton.IsEnabled = true;
+                WebDavRestoreButton.Content = "从 WebDAV 恢复";
+                return;
+            }
+
+            // Build selection list
+            var listView = new ListView
+            {
+                SelectionMode = ListViewSelectionMode.Single,
+                MaxHeight = 300
+            };
+            foreach (var b in backups)
+            {
+                var sizeText = b.Size > 0 ? $" ({FormatBytes(b.Size)})" : "";
+                listView.Items.Add(new ListViewItem
+                {
+                    Content = $"{b.Name}{sizeText}\n{b.LastModified:yyyy-MM-dd HH:mm:ss}",
+                    Tag = b
+                });
+            }
+            if (listView.Items.Count > 0)
+                listView.SelectedIndex = 0;
+
+            var selectDialog = new ContentDialog
+            {
+                Title = "选择远程备份",
+                Content = listView,
+                PrimaryButtonText = "下载并恢复",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = this.XamlRoot
+            };
+
+            var selectResult = await selectDialog.WithAppTheme().ShowAsync();
+            if (selectResult != ContentDialogResult.Primary || listView.SelectedItem is not ListViewItem selectedItem)
+            {
+                WebDavRestoreButton.IsEnabled = true;
+                WebDavRestoreButton.Content = "从 WebDAV 恢复";
+                return;
+            }
+
+            var selectedBackup = (Services.WebDavBackupItem)selectedItem.Tag;
+
+            // Confirm overwrite
+            var confirmDialog = new ContentDialog
+            {
+                Title = "确认恢复备份？",
+                Content = $"将从远程恢复: {selectedBackup.Name}\n\n⚠️ 此操作将完全覆盖当前所有的节点和参数。",
+                PrimaryButtonText = "确认恢复",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = this.XamlRoot
+            };
+            if (await confirmDialog.WithAppTheme().ShowAsync() != ContentDialogResult.Primary)
+            {
+                WebDavRestoreButton.IsEnabled = true;
+                WebDavRestoreButton.Content = "从 WebDAV 恢复";
+                return;
+            }
+
+            WebDavRestoreButton.Content = "下载中...";
+            var tempPath = Path.Combine(Path.GetTempPath(), $"swell_restore_{Guid.NewGuid():N}.zip");
+
+            try
+            {
+                await Services.WebDavBackupService.DownloadBackupAsync(
+                    ViewModel.WebDavUrl,
+                    ViewModel.WebDavUsername,
+                    ViewModel.WebDavPassword,
+                    selectedBackup.FullPath,
+                    tempPath);
+
+                await NodesManager.Instance.ImportBackupAsync(tempPath);
+
+                ViewModel.LoadSettings();
+                InitializeSettings();
+
+                var successDialog = new ContentDialog
+                {
+                    Title = "恢复成功",
+                    Content = "备份已成功从 WebDAV 恢复！所有节点与设置已恢复至当前界面。",
+                    CloseButtonText = "确定",
+                    XamlRoot = this.XamlRoot
+                };
+                await successDialog.WithAppTheme().ShowAsync();
+            }
+            catch (Exception ex)
+            {
+                var errDialog = new ContentDialog
+                {
+                    Title = "恢复失败",
+                    Content = ex.Message,
+                    CloseButtonText = "确定",
+                    XamlRoot = this.XamlRoot
+                };
+                await errDialog.WithAppTheme().ShowAsync();
+            }
+            finally
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                WebDavRestoreButton.IsEnabled = true;
+                WebDavRestoreButton.Content = "从 WebDAV 恢复";
+            }
+        }
+
+        private static string FormatBytes(long bytes)
+        {
+            if (bytes < 1024) return $"{bytes} B";
+            if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
+            if (bytes < 1024L * 1024 * 1024) return $"{bytes / (1024.0 * 1024):F1} MB";
+            return $"{bytes / (1024.0 * 1024 * 1024):F1} GB";
         }
 
         // ── Sing-box Core Management Handlers ────────────────────────────────

@@ -21,7 +21,7 @@ namespace AnywhereWinUI.Services
         public string? LastTunServerHost { get; set; }
 
         // Local Proxy Port (mixed SOCKS5+HTTP inbound)
-        public int MixedPort { get; set; } = 2080;
+        public int MixedPort { get; set; } = 1081;
         public bool AllowLanAccess { get; set; } = false;
 
         // Routing Rules State
@@ -78,6 +78,12 @@ namespace AnywhereWinUI.Services
         public string TailscaleAdvertiseRoutes { get; set; } = string.Empty;
         public string TailscaleExitNode { get; set; } = string.Empty;
         public bool TailscaleAdvertiseExitNode { get; set; } = false;
+
+        // WebDAV Backup
+        public string WebDavUrl { get; set; } = string.Empty;
+        public string WebDavUsername { get; set; } = string.Empty;
+        public string WebDavPassword { get; set; } = string.Empty;
+        public string WebDavPath { get; set; } = "/SwellProxy";
 
         private AppSession()
         {
@@ -161,6 +167,12 @@ namespace AnywhereWinUI.Services
             if (Helpers.LocalSettingsHelper.TryGetValue<string>("tailscaleAdvertiseRoutes", out var tsAdv) && !string.IsNullOrEmpty(tsAdv)) TailscaleAdvertiseRoutes = tsAdv;
             if (Helpers.LocalSettingsHelper.TryGetValue<string>("tailscaleExitNode", out var tsExit) && !string.IsNullOrEmpty(tsExit)) TailscaleExitNode = tsExit;
             if (Helpers.LocalSettingsHelper.TryGetValue<bool>("tailscaleAdvertiseExitNode", out var tsAEN)) TailscaleAdvertiseExitNode = tsAEN;
+
+            // 加载 WebDAV 设置
+            if (Helpers.LocalSettingsHelper.TryGetValue<string>("webDavUrl", out var wvUrl) && !string.IsNullOrEmpty(wvUrl)) WebDavUrl = wvUrl;
+            if (Helpers.LocalSettingsHelper.TryGetValue<string>("webDavUsername", out var wvUser)) WebDavUsername = wvUser;
+            if (Helpers.LocalSettingsHelper.TryGetValue<string>("webDavPassword", out var wvPwd)) WebDavPassword = wvPwd;
+            if (Helpers.LocalSettingsHelper.TryGetValue<string>("webDavPath", out var wvPath) && !string.IsNullOrEmpty(wvPath)) WebDavPath = wvPath;
         }
 
         private static bool IsValidTunStack(string? value)

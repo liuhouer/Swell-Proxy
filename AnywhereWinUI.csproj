@@ -4,6 +4,7 @@
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <AssemblyName>Swell Proxy</AssemblyName>
+    <PackageId>SwellProxy</PackageId>
     <RootNamespace>AnywhereWinUI</RootNamespace>
     <Title>Swell Proxy</Title>
     <Product>Swell Proxy</Product>
