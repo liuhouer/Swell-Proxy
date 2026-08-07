@@ -279,6 +279,15 @@ namespace AnywhereWinUI.Services
             Save();
         }
 
+        public void EditSubscription(string subId, string name, string url)
+        {
+            var sub = Subscriptions.Find(s => s.Id == subId);
+            if (sub == null) return;
+            sub.Name = name;
+            sub.Url = url;
+            Save();
+        }
+
         /// <summary>
         /// 更新订阅。成功返回 null，失败返回错误描述字符串。
         /// </summary>

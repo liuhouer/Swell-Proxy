@@ -261,6 +261,64 @@ namespace AnywhereWinUI.Views
                 refreshBtn.IsEnabled   = true;
             };
 
+            // ── Edit button with Flyout ──────────────────────────────────────
+            var editNameInput = new TextBox
+            {
+                Header = "备注名称",
+                Text = sub.Name,
+                TextWrapping = TextWrapping.Wrap
+            };
+            var editUrlInput = new TextBox
+            {
+                Header = "订阅链接",
+                Text = sub.Url,
+                TextWrapping = TextWrapping.Wrap
+            };
+            var editSaveBtn = new Button
+            {
+                Content = "保存",
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+
+            var editFlyoutPanel = new StackPanel { Spacing = 12, MaxWidth = 300 };
+            editFlyoutPanel.Children.Add(editNameInput);
+            editFlyoutPanel.Children.Add(editUrlInput);
+            editFlyoutPanel.Children.Add(editSaveBtn);
+
+            var editFlyout = new Flyout
+            {
+                Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Bottom,
+                Content = editFlyoutPanel
+            };
+
+            var editBtn = new Button
+            {
+                Padding         = new Thickness(6),
+                Background      = new SolidColorBrush(Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                Content         = new FontIcon { Glyph = "\uE70F", FontSize = 14 },
+                Flyout          = editFlyout
+            };
+            ToolTipService.SetToolTip(editBtn, "编辑订阅");
+
+            editSaveBtn.Click += (_, _) =>
+            {
+                editFlyout.Hide();
+                string newName = (editNameInput.Text ?? string.Empty).Trim();
+                string newUrl  = (editUrlInput.Text ?? string.Empty).Trim();
+                if (string.IsNullOrEmpty(newUrl)) return;
+                if (string.IsNullOrWhiteSpace(newName)) newName = newUrl;
+                try { NodesManager.Instance.EditSubscription(sub.Id, newName, newUrl); }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[ManageSubDialog] Edit failed: {ex.Message}");
+                }
+                _onDataChanged?.Invoke();
+                // Update displayed info without full rebuild
+                nameBlock.Text = newName;
+                urlBlock.Text  = newUrl;
+            };
+
             // ── Delete button with Flyout confirm ─────────────────────────────
             var confirmTitle = new TextBlock
             {
@@ -329,10 +387,13 @@ namespace AnywhereWinUI.Views
             cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             Grid.SetColumn(infoPanel,  0);
-            Grid.SetColumn(refreshBtn, 1);
-            Grid.SetColumn(deleteBtn,  2);
+            Grid.SetColumn(editBtn,    1);
+            Grid.SetColumn(refreshBtn, 2);
+            Grid.SetColumn(deleteBtn,  3);
             cardGrid.Children.Add(infoPanel);
+            cardGrid.Children.Add(editBtn);
             cardGrid.Children.Add(refreshBtn);
             cardGrid.Children.Add(deleteBtn);
 
