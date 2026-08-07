@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Controls;
 using WinUIEx;
 using AnywhereWinUI.Services;
 
+using Windows.ApplicationModel.DataTransfer;
 using AnywhereWinUI.ViewModels;
 
 namespace AnywhereWinUI
@@ -604,6 +605,21 @@ namespace AnywhereWinUI
                 var privacyItem = new MenuFlyoutItem { Text = "锁定并隐藏" };
                 privacyItem.Click += async (_, _) => await ViewModel.TogglePrivacyModeAsync();
                 flyout.Items.Add(privacyItem);
+
+                flyout.Items.Add(new MenuFlyoutSeparator());
+
+                var copyProxyItem = new MenuFlyoutItem { Text = "复制终端代理命令" };
+                copyProxyItem.Click += (_, _) =>
+                {
+                    int port = AppSession.Instance.MixedPort;
+                    string psCmd = $"$env:HTTP_PROXY=\"http://127.0.0.1:{port}\"; $env:HTTPS_PROXY=\"http://127.0.0.1:{port}\"";
+                    string bashCmd = $"export http_proxy=http://127.0.0.1:{port} https_proxy=http://127.0.0.1:{port}";
+                    string text = $"# PowerShell\r\n{psCmd}\r\n\r\n# Bash / WSL / Git Bash\r\n{bashCmd}";
+                    var pkg = new DataPackage();
+                    pkg.SetText(text);
+                    Clipboard.SetContent(pkg);
+                };
+                flyout.Items.Add(copyProxyItem);
 
                 flyout.Items.Add(new MenuFlyoutSeparator());
 
