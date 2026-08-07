@@ -8,6 +8,7 @@
     <RootNamespace>AnywhereWinUI</RootNamespace>
     <Title>Swell Proxy</Title>
     <Product>Swell Proxy</Product>
+    <Authors>Jeey</Authors>
     <ApplicationIcon>Assets\output.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Platforms>x86;x64;ARM64</Platforms>
@@ -24,7 +25,7 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <Version>3.3.1</Version>
+    <Version>3.3.2</Version>
   </PropertyGroup>
 
   <!-- Publish & Optimization Properties for Ultra-Low Resource Usage -->
