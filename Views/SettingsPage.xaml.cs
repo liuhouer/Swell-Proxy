@@ -12,6 +12,9 @@ using AnywhereWinUI.Services;
 using AnywhereWinUI.ViewModels;
 using Windows.Storage.Pickers;
 using System.Collections.Generic;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI;
 
 namespace AnywhereWinUI.Views
 {
@@ -283,6 +286,7 @@ namespace AnywhereWinUI.Views
                     // Re-load UI states from newly imported config
                     ViewModel.LoadSettings();
                     InitializeSettings();
+                    RefreshServersPage();
 
                     var dialog = new ContentDialog
                     {
@@ -318,6 +322,17 @@ namespace AnywhereWinUI.Views
         {
             if (WebDavPasswordInput != null)
                 ViewModel.WebDavPassword = WebDavPasswordInput.Password;
+        }
+
+        private void RefreshServersPage()
+        {
+            try
+            {
+                var serversVm = App.Current.Services.GetRequiredService<ServersViewModel>();
+                serversVm.LoadSubscriptions();
+                serversVm.LoadServersList();
+            }
+            catch { }
         }
 
         private async void WebDavBackupButton_Click(object sender, RoutedEventArgs e)
@@ -450,10 +465,61 @@ namespace AnywhereWinUI.Views
             if (listView.Items.Count > 0)
                 listView.SelectedIndex = 0;
 
+            var errorText = new TextBlock
+            {
+                Text = "",
+                Foreground = new SolidColorBrush(Colors.Red),
+                TextWrapping = TextWrapping.Wrap,
+                Visibility = Visibility.Collapsed
+            };
+
+            var deleteBtn = new Button
+            {
+                Content = "删除选中备份",
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 8, 0, 0),
+                Padding = new Thickness(12, 5, 12, 5),
+                CornerRadius = new CornerRadius(4)
+            };
+
+            deleteBtn.Click += async (s, args) =>
+            {
+                errorText.Visibility = Visibility.Collapsed;
+                if (listView.SelectedItem is not ListViewItem selItem)
+                {
+                    errorText.Text = "请先选中要删除的备份";
+                    errorText.Visibility = Visibility.Visible;
+                    return;
+                }
+
+                var backup = (Services.WebDavBackupItem)selItem.Tag;
+                try
+                {
+                    await Services.WebDavBackupService.DeleteBackupAsync(
+                        ViewModel.WebDavUrl,
+                        ViewModel.WebDavUsername,
+                        ViewModel.WebDavPassword,
+                        backup.FullPath);
+                    listView.Items.Remove(selItem);
+                    if (listView.Items.Count > 0)
+                        listView.SelectedIndex = 0;
+                }
+                catch (Exception ex)
+                {
+                    errorText.Text = $"删除失败: {ex.Message}";
+                    errorText.Visibility = Visibility.Visible;
+                }
+            };
+
+            var contentPanel = new StackPanel();
+            contentPanel.Children.Add(listView);
+            contentPanel.Children.Add(errorText);
+            contentPanel.Children.Add(deleteBtn);
+
             var selectDialog = new ContentDialog
             {
                 Title = "选择远程备份",
-                Content = listView,
+                Content = contentPanel,
                 PrimaryButtonText = "下载并恢复",
                 CloseButtonText = "取消",
                 DefaultButton = ContentDialogButton.Close,
@@ -503,6 +569,7 @@ namespace AnywhereWinUI.Views
 
                 ViewModel.LoadSettings();
                 InitializeSettings();
+                RefreshServersPage();
 
                 var successDialog = new ContentDialog
                 {

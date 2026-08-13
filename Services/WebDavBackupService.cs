@@ -116,6 +116,14 @@ namespace AnywhereWinUI.Services
             await response.Content.CopyToAsync(fs);
         }
 
+        public static async Task DeleteBackupAsync(string url, string username, string password, string remoteFilePath)
+        {
+            using var client = CreateClient(url, username, password);
+            var request = new HttpRequestMessage(HttpMethod.Delete, remoteFilePath);
+            var response = await client.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+        }
+
         private static async Task EnsureDirectoryAsync(HttpClient client, string baseUrl, string path)
         {
             var dirUrl = CombineUrl(baseUrl, path);

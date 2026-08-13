@@ -216,6 +216,8 @@ namespace AnywhereWinUI.Views
             UpdateControlBarUI();
             UpdateProxyModeUI();
             UpdateRoutingModeUI();
+
+            AppSession.RoutingModeChanged += (_, _) => DispatcherQueue.TryEnqueue(UpdateRoutingModeUI);
         }
 
         private void UpdateProxyModeUI()
@@ -468,6 +470,7 @@ namespace AnywhereWinUI.Views
                 AppSession.Instance.RoutingMode = mode;
                 Helpers.LocalSettingsHelper.SetValue("routingMode", mode);
                 UpdateRoutingModeUI();
+                AppSession.OnRoutingModeChanged(mode);
 
                 if (CoreManager.Instance.IsRunning)
                 {

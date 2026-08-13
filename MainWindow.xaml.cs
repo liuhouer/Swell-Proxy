@@ -623,6 +623,22 @@ namespace AnywhereWinUI
 
                 flyout.Items.Add(new MenuFlyoutSeparator());
 
+                var currentMode = AppSession.Instance.RoutingMode;
+
+                var smartItem = new MenuFlyoutItem { Text = (currentMode == "smart" ? "✓ " : "") + "智能分流" };
+                smartItem.Click += async (_, _) => await SetRoutingModeFromTray("smart");
+                flyout.Items.Add(smartItem);
+
+                var globalItem = new MenuFlyoutItem { Text = (currentMode == "global" ? "✓ " : "") + "全局路由" };
+                globalItem.Click += async (_, _) => await SetRoutingModeFromTray("global");
+                flyout.Items.Add(globalItem);
+
+                var directItem = new MenuFlyoutItem { Text = (currentMode == "direct" ? "✓ " : "") + "直接连接" };
+                directItem.Click += async (_, _) => await SetRoutingModeFromTray("direct");
+                flyout.Items.Add(directItem);
+
+                flyout.Items.Add(new MenuFlyoutSeparator());
+
                 var exitItem = new MenuFlyoutItem { Text = "退出程序" };
                 exitItem.Click += (_, _) => ExitApplication();
                 flyout.Items.Add(exitItem);
@@ -643,6 +659,24 @@ namespace AnywhereWinUI
                     ExitApplication();
                 }
             };
+        }
+
+        private async Task SetRoutingModeFromTray(string mode)
+        {
+            AppSession.Instance.RoutingMode = mode;
+            Helpers.LocalSettingsHelper.SetValue("routingMode", mode);
+            AppSession.OnRoutingModeChanged(mode);
+
+            if (CoreManager.Instance.IsRunning)
+            {
+                CoreManager.Instance.AppendLog("[系统] 检测到路由模式更新，正在自动重启代理引擎以重新加载配置...");
+                var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                if (node != null)
+                {
+                    string realConfig = await ConfigBuilder.BuildAsync(node);
+                    await CoreManager.Instance.StartAsync(realConfig);
+                }
+            }
         }
 
         private void UpdateAppIcon()

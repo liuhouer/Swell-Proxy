@@ -9,6 +9,13 @@ namespace AnywhereWinUI.Services
         private static readonly Lazy<AppSession> _instance = new(() => new AppSession());
         public static AppSession Instance => _instance.Value;
 
+        public static event EventHandler<string>? RoutingModeChanged;
+
+        public static void OnRoutingModeChanged(string mode)
+        {
+            RoutingModeChanged?.Invoke(null, mode);
+        }
+
         // Node Selection State
         public string SelectedNodeName { get; set; } = string.Empty;
         public string SelectedNodeProtocol { get; set; } = string.Empty;
