@@ -637,6 +637,26 @@ namespace AnywhereWinUI
                 directItem.Click += async (_, _) => await SetRoutingModeFromTray("direct");
                 flyout.Items.Add(directItem);
 
+                if (CoreManager.Instance.IsRunning)
+                {
+                    var stopItem = new MenuFlyoutItem { Text = "关闭代理" };
+                    stopItem.Click += async (_, _) =>
+                    {
+                        if (CoreManager.Instance.IsRunning)
+                        {
+                            CoreManager.Instance.AppendLog("[系统] 通过托盘菜单关闭代理...");
+                            await CoreManager.Instance.StopAsync();
+                        }
+                    };
+                    flyout.Items.Add(stopItem);
+                }
+                else
+                {
+                    var startItem = new MenuFlyoutItem { Text = "打开代理" };
+                    startItem.Click += async (_, _) => await StartProxyFromTray();
+                    flyout.Items.Add(startItem);
+                }
+
                 flyout.Items.Add(new MenuFlyoutSeparator());
 
                 var exitItem = new MenuFlyoutItem { Text = "退出程序" };
@@ -676,6 +696,86 @@ namespace AnywhereWinUI
                     string realConfig = await ConfigBuilder.BuildAsync(node);
                     await CoreManager.Instance.StartAsync(realConfig);
                 }
+            }
+        }
+
+        private async Task StartProxyFromTray()
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(NodesManager.Instance.SelectedNodeId) && NodesManager.Instance.Nodes.Count > 0)
+                {
+                    NodesManager.Instance.SelectedNodeId = NodesManager.Instance.Nodes[0].Id;
+                    NodesManager.Instance.Save();
+                }
+
+                if (AppSession.Instance.EnableTunMode && !Helpers.AdminHelper.IsAdministrator())
+                {
+                    var tcs = new System.Threading.Tasks.TaskCompletionSource<bool>();
+                    var dispatcher = this.DispatcherQueue;
+
+                    dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
+                    {
+                        try
+                        {
+                            var dialog = new ContentDialog
+                            {
+                                Title = "需要管理员权限",
+                                Content = "开启 TUN 模式需要管理员权限以创建虚拟网卡和接管系统路由。\n即将请求 UAC 提权并以管理员身份重启客户端。",
+                                PrimaryButtonText = "确认提权",
+                                CloseButtonText = "取消",
+                                XamlRoot = this.Content.XamlRoot
+                            };
+
+                            var result = await dialog.WithAppTheme().ShowAsync();
+                            if (result != ContentDialogResult.Primary)
+                            {
+                                tcs.SetResult(false);
+                                return;
+                            }
+
+                            string arg = AppSession.Instance.ProxyModeIndex == 3 ? "--tun-system-start" : "--tun-start";
+                            bool restarted = Helpers.AdminHelper.RestartAsAdmin(arg);
+                            tcs.SetResult(restarted);
+                        }
+                        catch (Exception ex)
+                        {
+                            System.Diagnostics.Debug.WriteLine($"[TUN] Failed to show admin dialog from tray: {ex.Message}");
+                            tcs.SetResult(false);
+                        }
+                    });
+
+                    await tcs.Task;
+                    return;
+                }
+
+                var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                string realConfig = await ConfigBuilder.BuildAsync(node);
+
+                bool success = await CoreManager.Instance.StartAsync(realConfig);
+                if (!success)
+                {
+                    var dialog = new ContentDialog
+                    {
+                        Title = "启动失败",
+                        Content = "核心启动失败，请检查配置或在日志页面查看详细信息。\n错误信息: " + CoreManager.Instance.LastError,
+                        CloseButtonText = "确定",
+                        XamlRoot = this.Content.XamlRoot
+                    };
+                    _ = dialog.WithAppTheme().ShowAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = "配置生成失败",
+                    Content = "生成节点配置时发生异常，可能配置缺失或不兼容。\n" + ex.Message,
+                    CloseButtonText = "确定",
+                    XamlRoot = this.Content.XamlRoot
+                };
+                _ = dialog.WithAppTheme().ShowAsync();
+                System.Diagnostics.Debug.WriteLine($"[Tray] Start error: {ex}");
             }
         }
 
