@@ -29,7 +29,7 @@
             <controls:Segmented x:Name="PageSegmented"
                                 Grid.Column="1"
                                 HorizontalAlignment="Right"
-                                SelectedIndex="0"
+                                SelectedIndex="1"
                                 SelectionChanged="PageSegmented_SelectionChanged">
                 <controls:Segmented.Resources>
                     <SolidColorBrush x:Key="SegmentedItemBackgroundPointerOver" Color="Transparent" />

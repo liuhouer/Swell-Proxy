@@ -662,6 +662,28 @@ namespace AnywhereWinUI.Views
             }
         }
 
+        private async void RefreshSubButton_Click(object sender, RoutedEventArgs e)
+        {
+            var selectedGroupId = ViewModel.SelectedGroupFilterId;
+
+            // 仅在当前选中的是具体订阅分组时执行刷新
+            if (string.IsNullOrEmpty(selectedGroupId) ||
+                selectedGroupId == "__all__" ||
+                selectedGroupId == "__favorites__" ||
+                selectedGroupId == "__manual__")
+            {
+                return;
+            }
+
+            var sub = ViewModel.Subscriptions.FirstOrDefault(s => s.Id == selectedGroupId);
+            if (sub != null)
+            {
+                RefreshSubButton.IsEnabled = false;
+                await ViewModel.UpdateSubscriptionCommand.ExecuteAsync(sub);
+                RefreshSubButton.IsEnabled = true;
+            }
+        }
+
         private void UpdateGroupFilterButtonToolTip()
         {
             var selected = ViewModel.GroupFilters.FirstOrDefault(g =>

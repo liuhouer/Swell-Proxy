@@ -27,8 +27,8 @@ namespace AnywhereWinUI.Views
             _onDataChanged = onDataChanged;
             _initialized = true;
 
-            // Default to Add page
-            ApplyAddPage();
+            // Default to Manage page
+            ApplyManagePage();
         }
 
         // ── Page switching ────────────────────────────────────────────────────
