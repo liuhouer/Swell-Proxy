@@ -1154,9 +1154,17 @@ namespace AnywhereWinUI.Views
                 }
             };
 
+            var shareAllItem = new MenuFlyoutItem
+            {
+                Text = "全部分享节点",
+                Icon = new FontIcon { Glyph = "\uE8C8" }
+            };
+            shareAllItem.Click += ShareAllServers_Click;
+
             flyout.Items.Add(editItem);
             flyout.Items.Add(deleteItem);
             flyout.Items.Add(shareItem);
+            flyout.Items.Add(shareAllItem);
             flyout.Items.Add(new MenuFlyoutSeparator());
             flyout.Items.Add(favoriteItem);
 
@@ -1170,6 +1178,36 @@ namespace AnywhereWinUI.Views
             }
 
             args.Handled = true;
+        }
+
+        private void ServersListView_KeyDown(object sender, KeyRoutedEventArgs e)
+        {
+            var ctrlState = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control);
+            if (e.Key == Windows.System.VirtualKey.C && ctrlState.HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down))
+            {
+                CopyAllFilteredShareUrlsToClipboard();
+                e.Handled = true;
+            }
+        }
+
+        private void ShareAllServers_Click(object sender, RoutedEventArgs e)
+        {
+            CopyAllFilteredShareUrlsToClipboard();
+        }
+
+        private void CopyAllFilteredShareUrlsToClipboard()
+        {
+            string urls = ViewModel.GetFilteredShareUrlsText();
+            if (!string.IsNullOrEmpty(urls))
+            {
+                try
+                {
+                    var package = new DataPackage();
+                    package.SetText(urls);
+                    Clipboard.SetContent(package);
+                }
+                catch { }
+            }
         }
 
         // ================= Bottom Action Buttons =================

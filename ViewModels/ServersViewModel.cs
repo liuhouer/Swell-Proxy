@@ -2,6 +2,7 @@ using System;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -287,6 +288,14 @@ namespace AnywhereWinUI.ViewModels
             }).ToList();
 
             await Task.WhenAll(tasks);
+
+            _dispatcherQueue.TryEnqueue(() =>
+            {
+                if (SortMode == ServerSortMode.Latency)
+                {
+                    ApplyFilters();
+                }
+            });
         }
 
         [RelayCommand]
@@ -336,10 +345,8 @@ namespace AnywhereWinUI.ViewModels
                     }
                 }
 
-                if (SortMode == ServerSortMode.Latency)
-                {
-                    ApplyFilters();
-                }
+                // Latency re-sort is now handled only after PingAllServersAsync completes,
+                // so individual latency tests no longer trigger re-sorting.
             });
         }
 
@@ -563,6 +570,25 @@ namespace AnywhereWinUI.ViewModels
             
             LoadSubscriptions();
             LoadServersList();
+        }
+
+        public string GetFilteredShareUrlsText()
+        {
+            var sb = new StringBuilder();
+            foreach (var item in FilteredServers)
+            {
+                var node = NodesManager.Instance.Nodes.Find(n => n.Id == item.Id);
+                if (node != null)
+                {
+                    string link = NodesManager.ToShareUrl(node);
+                    if (!string.IsNullOrEmpty(link))
+                    {
+                        if (sb.Length > 0) sb.AppendLine();
+                        sb.Append(link);
+                    }
+                }
+            }
+            return sb.ToString();
         }
     }
 }
