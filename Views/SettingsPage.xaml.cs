@@ -10,7 +10,6 @@ using Windows.UI;
 using AnywhereWinUI.Helpers;
 using AnywhereWinUI.Services;
 using AnywhereWinUI.ViewModels;
-using Windows.Storage.Pickers;
 using System.Collections.Generic;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml.Media;
@@ -24,6 +23,7 @@ namespace AnywhereWinUI.Views
         public ViewModels.MainViewModel MainViewModel { get; }
 
         private bool _isLoaded;
+        private bool _suppressEngineSelectionChanged;
 
         // ── Color Forwarding Properties for x:Bind ───────────────────────────
         public Color SsColor
@@ -64,7 +64,7 @@ namespace AnywhereWinUI.Views
 
         public SettingsPage()
         {
-            NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Enabled;
+            NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Disabled;
             ViewModel = ((App)Application.Current).Services.GetService(typeof(ViewModels.SettingsViewModel)) as ViewModels.SettingsViewModel;
             MainViewModel = ((App)Application.Current).Services.GetService(typeof(ViewModels.MainViewModel)) as ViewModels.MainViewModel;
             this.InitializeComponent();
@@ -72,9 +72,20 @@ namespace AnywhereWinUI.Views
             _isLoaded = true;
         }
 
+        protected override void OnNavigatedFrom(Microsoft.UI.Xaml.Navigation.NavigationEventArgs e)
+        {
+            base.OnNavigatedFrom(e);
+            this.Bindings.StopTracking();
+        }
+
         private void InitializeSettings()
         {
             var mgr = NodesManager.Instance;
+
+            // 0. Display language selection
+            LanguageComboBox.ItemsSource = LanguageHelper.SupportedLanguages;
+            LanguageComboBox.SelectedIndex = LanguageHelper.IndexOf(LanguageHelper.GetSavedTag());
+            UpdateLanguageRestartBanner();
 
             // 1. Theme selection
             var currentTheme = MainWindow.Instance?.GetActiveTheme() ?? ElementTheme.Default;
@@ -100,12 +111,28 @@ namespace AnywhereWinUI.Views
                 }
             }
 
-            // 3. Initialize Core version text
-            SingboxVersionText.Text = $"当前版本: {GetLocalSingboxVersionText()}";
+            // 3. Initialize Core engine selection, version & 1.15 capability state
+            SetCoreEngineComboSelection(AppSession.Instance.CoreEngine);
+            RefreshCoreVersionUI();
 
             // 4. WebDAV password box init (PasswordBox doesn't support x:Bind)
             if (WebDavPasswordInput != null)
                 WebDavPasswordInput.Password = ViewModel.WebDavPassword;
+        }
+
+        private void SetCoreEngineComboSelection(string engine)
+        {
+            if (CoreEngineComboBox == null) return;
+            _suppressEngineSelectionChanged = true;
+            try
+            {
+                string normalized = ShoesConfigBuilder.NormalizeEngine(engine);
+                CoreEngineComboBox.SelectedIndex = string.Equals(normalized, ShoesConfigBuilder.EngineShoes, StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            }
+            finally
+            {
+                _suppressEngineSelectionChanged = false;
+            }
         }
 
         private void CategoriesListView_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -128,46 +155,67 @@ namespace AnywhereWinUI.Views
                 {
                     case "Appearance":
                         if (AppearancePanel != null) AppearancePanel.Visibility = Visibility.Visible;
-                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = "个性化外观";
-                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = "自定义主题风格、背景材质与界面显示细节";
+                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatAppearanceTitle;
+                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatAppearanceSub;
                         break;
                     case "Colors":
                         if (ColorsPanel != null) ColorsPanel.Visibility = Visibility.Visible;
-                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = "协议标识";
-                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = "自定义节点协议在卡片和列表中的颜色分类";
+                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatColorsTitle;
+                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatColorsSub;
                         break;
                     case "Routing":
                         if (RoutingPanel != null) RoutingPanel.Visibility = Visibility.Visible;
-                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = "路由分流";
-                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = "配置系统级的路由绕过策略与广告拦截规则";
+                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatRoutingTitle;
+                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatRoutingSub;
                         break;
                     case "DnsSettings":
                         if (DnsSettingsPanel != null) DnsSettingsPanel.Visibility = Visibility.Visible;
-                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = "DNS与解析";
-                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = "配置代理环境下的远端与直连DNS防污染及FakeDNS";
+                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatDnsTitle;
+                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatDnsSub;
                         break;
                     case "Tailscale":
                         if (TailscalePanel != null) TailscalePanel.Visibility = Visibility.Visible;
-                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = "Tailscale 组网";
-                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = "将 sing-box 接入 Tailscale 私有网络，实现内网穿透与多设备互联";
+                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatTailscaleTitle;
+                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatTailscaleSub;
                         break;
                     case "Backup":
                         if (BackupPanel != null) BackupPanel.Visibility = Visibility.Visible;
-                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = "备份与恢复";
-                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = "备份当前配置或从本地归档进行覆盖恢复";
+                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatBackupTitle;
+                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatBackupSub;
                         break;
                     case "Autostart":
                         if (AutostartPanel != null) AutostartPanel.Visibility = Visibility.Visible;
-                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = "开机与启动";
-                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = "管理客户端的自启动偏好与后台行为";
+                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatAutostartTitle;
+                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatAutostartSub;
                         break;
                     case "About":
                         if (AboutPanel != null) AboutPanel.Visibility = Visibility.Visible;
-                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = "关于与内核";
-                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = "关于 Swell Proxy 原生客户端及代理内核管理";
+                        if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatAboutTitle;
+                        if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatAboutSub;
                         break;
                 }
             }
+        }
+
+        private void UpdateLanguageRestartBanner()
+        {
+            if (LanguageRestartInfoBar == null) return;
+            var currentSaved = LanguageHelper.GetSavedTag();
+            LanguageRestartInfoBar.IsOpen = !string.Equals(currentSaved, LanguageHelper.StartupTag, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void LanguageComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_isLoaded) return;
+            var tag = LanguageHelper.TagAt(LanguageComboBox.SelectedIndex);
+            LanguageHelper.SaveTag(tag);
+            UpdateLanguageRestartBanner();
+        }
+
+        private async void LanguageRestartButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is Control btn) btn.IsEnabled = false;
+            await App.RestartAsync();
         }
 
         private void ThemeSegmented_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -199,6 +247,67 @@ namespace AnywhereWinUI.Views
             return Services.CoreUpdateService.GetLocalSingboxVersionText();
         }
 
+        private void RefreshCoreVersionUI()
+        {
+            var verText = GetLocalSingboxVersionText();
+            var numVer = Services.CoreUpdateService.GetLocalSingboxNumericVersion();
+            bool is115OrAbove = numVer != null && numVer >= new Version(1, 15, 0);
+            bool isShoes = string.Equals(AppSession.Instance.CoreEngine, ShoesConfigBuilder.EngineShoes, StringComparison.OrdinalIgnoreCase);
+
+            if (ActiveCoreTitleText != null)
+            {
+                ActiveCoreTitleText.Text = isShoes ? L.Settings_ShoesCoreTitle : L.Settings_CoreTitleText;
+            }
+
+            if (SingboxVersionText != null)
+            {
+                if (isShoes)
+                {
+                    var shoesVer = Services.CoreUpdateService.GetLocalShoesVersionText();
+                    SingboxVersionText.Text = string.Format(L.Settings_ShoesCoreVerFmt, shoesVer);
+                }
+                else
+                {
+                    SingboxVersionText.Text = is115OrAbove
+                        ? string.Format(L.Settings_CoreVer115Fmt, verText)
+                        : string.Format(L.Settings_CoreVerFmt, verText);
+                }
+            }
+
+            if (RestoreCoreButton != null)
+            {
+                RestoreCoreButton.Visibility = (!isShoes && Services.CoreUpdateService.HasBundledBackup)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }
+
+            if (ReplaceCoreButton != null)
+            {
+                ToolTipService.SetToolTip(ReplaceCoreButton, isShoes
+                    ? L.Settings_ReplaceShoesTooltip
+                    : L.Settings_ReplaceSingboxTooltip);
+            }
+
+            if (CheckUpdateButton != null && CheckUpdateButton.IsEnabled)
+            {
+                CheckUpdateButton.Content = (isShoes && !Services.CoreUpdateService.IsShoesInstalled)
+                    ? L.Settings_DownloadShoesBtnText
+                    : L.Settings_CheckUpdateBtnText;
+            }
+
+            if (TunStackComboBox != null)
+            {
+                TunStackComboBox.IsEnabled = !is115OrAbove;
+            }
+
+            if (TunStackDescText != null)
+            {
+                TunStackDescText.Text = is115OrAbove
+                    ? L.Settings_TunStackDesc115
+                    : L.Settings_TunStackDescDefault;
+            }
+        }
+
         private void ResetColorsButton_Click(object sender, RoutedEventArgs e)
         {
             ViewModel.ResetColorsCommand.Execute(null);
@@ -208,13 +317,12 @@ namespace AnywhereWinUI.Views
 
         private async void ExportBackupButton_Click(object sender, RoutedEventArgs e)
         {
-            var picker = new FileSavePicker();
-            picker.SuggestedStartLocation = PickerLocationId.DocumentsLibrary;
-            picker.FileTypeChoices.Add("Swell Proxy Backup", new List<string>() { ".zip" });
-            picker.SuggestedFileName = $"SwellProxy_Backup_{DateTime.Now:yyyyMMdd_HHmm}";
-
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance);
-            WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+            var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(MainWindow.Instance!.AppWindow.Id)
+            {
+                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary,
+                SuggestedFileName = $"SwellProxy_Backup_{DateTime.Now:yyyyMMdd_HHmm}"
+            };
+            picker.FileTypeChoices.Add("Swell Proxy Backup", new List<string> { ".zip" });
 
             var file = await picker.PickSaveFileAsync();
             if (file != null)
@@ -222,15 +330,15 @@ namespace AnywhereWinUI.Views
                 try
                 {
                     ExportBackupButton.IsEnabled = false;
-                    ExportBackupButton.Content = "导出中...";
+                    ExportBackupButton.Content = L.Settings_ExportingBtn;
 
                     await NodesManager.Instance.ExportBackupAsync(file.Path);
 
                     var dialog = new ContentDialog
                     {
-                        Title = "备份成功",
-                        Content = $"备份文件已成功保存至：\n{file.Path}",
-                        CloseButtonText = "确定",
+                        Title = L.Settings_ExportSuccessTitle,
+                        Content = string.Format(L.Settings_ExportSuccessFmt, file.Path),
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await dialog.WithAppTheme().ShowAsync();
@@ -239,9 +347,9 @@ namespace AnywhereWinUI.Views
                 {
                     var dialog = new ContentDialog
                     {
-                        Title = "备份失败",
+                        Title = L.Settings_ExportFailTitle,
                         Content = ex.Message,
-                        CloseButtonText = "确定",
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await dialog.WithAppTheme().ShowAsync();
@@ -249,7 +357,7 @@ namespace AnywhereWinUI.Views
                 finally
                 {
                     ExportBackupButton.IsEnabled = true;
-                    ExportBackupButton.Content = "导出备份";
+                    ExportBackupButton.Content = L.Settings_ExportBtnText;
                 }
             }
         }
@@ -258,10 +366,10 @@ namespace AnywhereWinUI.Views
         {
             var confirmDialog = new ContentDialog
             {
-                Title = "确认导入备份？",
-                Content = "导入备份将彻底覆盖您当前的全部节点、订阅和个性化设置。此操作不可逆。\n\n是否继续？",
-                PrimaryButtonText = "确认导入",
-                CloseButtonText = "取消",
+                Title = L.Settings_ImportConfirmTitle,
+                Content = L.Settings_ImportConfirmMsg,
+                PrimaryButtonText = L.Settings_ImportConfirmPrimary,
+                CloseButtonText = L.Dialog_Cancel,
                 DefaultButton = ContentDialogButton.Close,
                 XamlRoot = this.XamlRoot
             };
@@ -272,14 +380,14 @@ namespace AnywhereWinUI.Views
             var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance);
             var backupFilePath = await Helpers.Win32FilePickerHelper.PickSingleFileAsync(
                 hwnd,
-                filters: [("Swell Proxy 备份", "*.zip")],
-                title: "选择备份文件");
+                filters: [(L.Settings_BackupFilterName, "*.zip")],
+                title: L.Settings_SelectBackupTitle);
             if (backupFilePath != null)
             {
                 try
                 {
                     ImportBackupButton.IsEnabled = false;
-                    ImportBackupButton.Content = "导入中...";
+                    ImportBackupButton.Content = L.Settings_ImportingBtn;
 
                     await NodesManager.Instance.ImportBackupAsync(backupFilePath);
 
@@ -290,9 +398,9 @@ namespace AnywhereWinUI.Views
 
                     var dialog = new ContentDialog
                     {
-                        Title = "恢复成功",
-                        Content = "备份已成功导入！所有节点与设置已恢复至当前界面。",
-                        CloseButtonText = "确定",
+                        Title = L.Settings_ImportSuccessTitle,
+                        Content = L.Settings_ImportSuccessMsg,
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await dialog.WithAppTheme().ShowAsync();
@@ -301,9 +409,9 @@ namespace AnywhereWinUI.Views
                 {
                     var dialog = new ContentDialog
                     {
-                        Title = "恢复失败",
+                        Title = L.Settings_ImportFailTitle,
                         Content = ex.Message,
-                        CloseButtonText = "确定",
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await dialog.WithAppTheme().ShowAsync();
@@ -311,7 +419,7 @@ namespace AnywhereWinUI.Views
                 finally
                 {
                     ImportBackupButton.IsEnabled = true;
-                    ImportBackupButton.Content = "导入恢复";
+                    ImportBackupButton.Content = L.Settings_ImportBtnText;
                 }
             }
         }
@@ -607,12 +715,312 @@ namespace AnywhereWinUI.Views
             return $"{bytes / (1024.0 * 1024 * 1024):F1} GB";
         }
 
-        // ── Sing-box Core Management Handlers ────────────────────────────────
+        // ── Dual-Core & Sing-box / Shoes Core Management Handlers ────────────
+
+        private async void CoreEngineComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_isLoaded || _suppressEngineSelectionChanged) return;
+
+            string targetEngine = (CoreEngineComboBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() == ShoesConfigBuilder.EngineShoes
+                ? ShoesConfigBuilder.EngineShoes
+                : ShoesConfigBuilder.EngineSingBox;
+
+            if (string.Equals(AppSession.Instance.CoreEngine, targetEngine, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (targetEngine == ShoesConfigBuilder.EngineShoes && !Services.CoreUpdateService.IsShoesInstalled)
+            {
+                var promptDialog = new ContentDialog
+                {
+                    Title = L.Settings_ShoesDownloadPromptTitle,
+                    Content = L.Settings_ShoesDownloadPromptMsg,
+                    PrimaryButtonText = L.Settings_ShoesDownloadNowBtn,
+                    SecondaryButtonText = L.Settings_ShoesPickLocalBtn,
+                    CloseButtonText = L.Dialog_Cancel,
+                    DefaultButton = ContentDialogButton.Primary,
+                    XamlRoot = this.XamlRoot
+                };
+
+                var choice = await promptDialog.WithAppTheme().ShowAsync();
+                bool ready = false;
+                if (choice == ContentDialogResult.Primary)
+                {
+                    ready = await DownloadOrUpdateShoesAsync(forceInstall: true);
+                }
+                else if (choice == ContentDialogResult.Secondary)
+                {
+                    ready = await PickAndInstallLocalShoesAsync(showSuccessDialog: false);
+                }
+
+                if (!ready || !Services.CoreUpdateService.IsShoesInstalled)
+                {
+                    SetCoreEngineComboSelection(ShoesConfigBuilder.EngineSingBox);
+                    RefreshCoreVersionUI();
+                    return;
+                }
+            }
+
+            AppSession.Instance.CoreEngine = targetEngine;
+            LocalSettingsHelper.SetValue("coreEngine", targetEngine);
+            RefreshCoreVersionUI();
+
+            if (CoreManager.Instance.IsRunning)
+            {
+                try
+                {
+                    CoreManager.Instance.AppendLog(string.Format(L.Shoes_EngineSwitchedRestartFmt, targetEngine));
+                    var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                    string runtimeCfg = await ConfigBuilder.BuildAsync(node);
+                    await CoreManager.Instance.StopAsync();
+                    await CoreManager.Instance.StartAsync(runtimeCfg);
+                }
+                catch (Exception ex)
+                {
+                    CoreManager.Instance.AppendLog("[异常] 切换内核重启失败: " + ex.Message);
+                }
+            }
+        }
+
+        private async Task<bool> DownloadOrUpdateShoesAsync(bool forceInstall)
+        {
+            CheckUpdateButton.IsEnabled = false;
+            CheckUpdateButton.Content = L.Settings_CheckingBtn;
+
+            try
+            {
+                var updater = new Services.CoreUpdateService();
+                var proxyUrl = CoreManager.Instance.IsRunning ? $"socks5://127.0.0.1:{AppSession.Instance.MixedPort}" : null;
+                var info = await updater.CheckShoesAsync(proxyUrl, forceInstallIfMissing: forceInstall, CancellationToken.None);
+
+                if (info == null)
+                {
+                    if (!forceInstall && Services.CoreUpdateService.IsShoesInstalled)
+                    {
+                        var upToDateDialog = new ContentDialog
+                        {
+                            Title = L.Settings_CoreCheckTitle,
+                            Content = string.Format(L.Settings_ShoesUpToDateFmt, Services.CoreUpdateService.GetLocalShoesVersionText()),
+                            CloseButtonText = L.Dialog_OK,
+                            XamlRoot = this.XamlRoot
+                        };
+                        await upToDateDialog.WithAppTheme().ShowAsync();
+                        return true;
+                    }
+
+                    var missingDialog = new ContentDialog
+                    {
+                        Title = L.Settings_CheckFailTitle,
+                        Content = L.Settings_ShoesReleaseNotFoundMsg,
+                        CloseButtonText = L.Dialog_OK,
+                        XamlRoot = this.XamlRoot
+                    };
+                    await missingDialog.WithAppTheme().ShowAsync();
+                    return false;
+                }
+
+                var proxyRunning = CoreManager.Instance.IsRunning;
+                if (!forceInstall)
+                {
+                    var stopWarning = proxyRunning ? L.Settings_CoreStopWarning : string.Empty;
+                    var confirmDialog = new ContentDialog
+                    {
+                        Title = L.Settings_NewVerTitle,
+                        Content = string.Format(L.Settings_ShoesConfirmUpdateFmt, info.TagName, stopWarning),
+                        PrimaryButtonText = L.Settings_ConfirmUpdateBtn,
+                        CloseButtonText = L.Dialog_Cancel,
+                        XamlRoot = this.XamlRoot
+                    };
+
+                    if (await confirmDialog.WithAppTheme().ShowAsync() != ContentDialogResult.Primary)
+                    {
+                        return false;
+                    }
+                }
+
+                var progressText = new TextBlock { Text = L.Settings_PreparingDownload, Margin = new Thickness(0, 0, 0, 10) };
+                var progressBar = new ProgressBar { IsIndeterminate = true, Width = 300 };
+                var stackPanel = new StackPanel { Children = { progressText, progressBar } };
+
+                var progressDialog = new ContentDialog
+                {
+                    Title = L.Settings_UpdatingShoesTitle,
+                    Content = stackPanel,
+                    XamlRoot = this.XamlRoot
+                };
+
+                var progress = new Progress<string>(msg =>
+                {
+                    DispatcherQueue.TryEnqueue(() => progressText.Text = msg);
+                });
+
+                var updateTask = updater.UpdateAsync(info, proxyUrl, progress, CancellationToken.None, async () =>
+                {
+                    if (proxyRunning && string.Equals(AppSession.Instance.ActiveCoreEngine, ShoesConfigBuilder.EngineShoes, StringComparison.OrdinalIgnoreCase))
+                    {
+                        await CoreManager.Instance.StopAsync();
+                        await Task.Delay(400);
+                    }
+                    try
+                    {
+                        foreach (var p in Process.GetProcessesByName("shoes"))
+                        {
+                            try { p.Kill(); } catch { }
+                        }
+                    }
+                    catch { }
+                });
+
+                _ = progressDialog.WithAppTheme().ShowAsync();
+
+                try
+                {
+                    await updateTask;
+                    progressDialog.Hide();
+                    await Task.Delay(50);
+
+                    RefreshCoreVersionUI();
+
+                    if (!forceInstall)
+                    {
+                        var reconnectNote = (proxyRunning && !CoreManager.Instance.IsRunning) ? L.Settings_CoreReconnectNote : string.Empty;
+                        var successDialog = new ContentDialog
+                        {
+                            Title = L.Settings_UpdateDoneTitle,
+                            Content = string.Format(L.Settings_ShoesUpdateDoneFmt, info.TagName, reconnectNote),
+                            CloseButtonText = L.Dialog_OK,
+                            XamlRoot = this.XamlRoot
+                        };
+                        await successDialog.WithAppTheme().ShowAsync();
+                    }
+
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    progressDialog.Hide();
+                    await Task.Delay(50);
+                    var errDialog = new ContentDialog
+                    {
+                        Title = L.Settings_UpdateFailTitle,
+                        Content = ex.Message,
+                        CloseButtonText = L.Dialog_OK,
+                        XamlRoot = this.XamlRoot
+                    };
+                    await errDialog.WithAppTheme().ShowAsync();
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = L.Settings_CheckFailTitle,
+                    Content = string.Format(L.Settings_CheckFailFmt, ex.Message),
+                    CloseButtonText = L.Dialog_OK,
+                    XamlRoot = this.XamlRoot
+                };
+                await dialog.WithAppTheme().ShowAsync();
+                return false;
+            }
+            finally
+            {
+                CheckUpdateButton.IsEnabled = true;
+                RefreshCoreVersionUI();
+            }
+        }
+
+        private async Task<bool> PickAndInstallLocalShoesAsync(bool showSuccessDialog)
+        {
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance);
+            var filePath = await Helpers.Win32FilePickerHelper.PickSingleFileAsync(
+                hwnd,
+                filters: [(L.Settings_ExeFilterName, "*.exe")],
+                title: L.Settings_SelectShoesTitle);
+            if (filePath == null) return false;
+
+            var probe = await Task.Run(() => Services.CoreUpdateService.ProbeShoesExecutable(filePath));
+            if (!probe.IsValid)
+            {
+                var invalidDialog = new ContentDialog
+                {
+                    Title = L.Settings_InvalidShoesTitle,
+                    Content = string.Format(L.Settings_InvalidShoesFmt, probe.VersionDisplay),
+                    CloseButtonText = L.Dialog_OK,
+                    XamlRoot = this.XamlRoot
+                };
+                await invalidDialog.WithAppTheme().ShowAsync();
+                return false;
+            }
+
+            var wasRunningShoes = CoreManager.Instance.IsRunning &&
+                                  string.Equals(AppSession.Instance.ActiveCoreEngine, ShoesConfigBuilder.EngineShoes, StringComparison.OrdinalIgnoreCase);
+            if (wasRunningShoes)
+            {
+                await CoreManager.Instance.StopAsync();
+                await Task.Delay(400);
+            }
+
+            try
+            {
+                foreach (var p in Process.GetProcessesByName("shoes"))
+                {
+                    try { p.Kill(); } catch { }
+                }
+            }
+            catch { }
+
+            try
+            {
+                Services.CoreUpdateService.InstallLocalShoesExecutable(filePath);
+                RefreshCoreVersionUI();
+
+                if (wasRunningShoes)
+                {
+                    var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                    var cfg = await ConfigBuilder.BuildAsync(node);
+                    await CoreManager.Instance.StartAsync(cfg);
+                }
+
+                if (showSuccessDialog)
+                {
+                    var dialog = new ContentDialog
+                    {
+                        Title = L.Settings_CoreReplaceOkTitle,
+                        Content = string.Format(L.Settings_ShoesReplaceOkFmt, probe.VersionDisplay, Path.GetFileName(filePath)),
+                        CloseButtonText = L.Dialog_OK,
+                        XamlRoot = this.XamlRoot
+                    };
+                    await dialog.WithAppTheme().ShowAsync();
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = L.Settings_CoreReplaceFailTitle,
+                    Content = string.Format(L.Settings_CoreReplaceFailFmt, ex.Message),
+                    CloseButtonText = L.Dialog_OK,
+                    XamlRoot = this.XamlRoot
+                };
+                await dialog.WithAppTheme().ShowAsync();
+                return false;
+            }
+        }
 
         private async void CheckUpdateButton_Click(object sender, RoutedEventArgs e)
         {
+            if (string.Equals(AppSession.Instance.CoreEngine, ShoesConfigBuilder.EngineShoes, StringComparison.OrdinalIgnoreCase))
+            {
+                await DownloadOrUpdateShoesAsync(forceInstall: !Services.CoreUpdateService.IsShoesInstalled);
+                return;
+            }
+
             CheckUpdateButton.IsEnabled = false;
-            CheckUpdateButton.Content = "正在检查...";
+            CheckUpdateButton.Content = L.Settings_CheckingBtn;
 
             try
             {
@@ -624,9 +1032,9 @@ namespace AnywhereWinUI.Views
                 {
                     var dialog = new ContentDialog
                     {
-                        Title = "内核检查更新",
-                        Content = $"当前已是最新版本或网络无法访问。\n本地版本: {GetLocalSingboxVersionText()}",
-                        CloseButtonText = "确定",
+                        Title = L.Settings_CoreCheckTitle,
+                        Content = string.Format(L.Settings_CoreUpToDateFmt, GetLocalSingboxVersionText()),
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await dialog.WithAppTheme().ShowAsync();
@@ -634,14 +1042,14 @@ namespace AnywhereWinUI.Views
                 }
 
                 var proxyRunning = CoreManager.Instance.IsRunning;
-                var stopWarning = proxyRunning ? "\n\n⚠️ 当前代理将暂时停止，更新后请手动重新连接。" : string.Empty;
+                var stopWarning = proxyRunning ? L.Settings_CoreStopWarning : string.Empty;
 
                 var confirmDialog = new ContentDialog
                 {
-                    Title = "发现新版本",
-                    Content = $"是否将内核更新至 {info.TagName}？{stopWarning}",
-                    PrimaryButtonText = "确认更新",
-                    CloseButtonText = "取消",
+                    Title = L.Settings_NewVerTitle,
+                    Content = string.Format(L.Settings_CoreConfirmUpdateFmt, info.TagName, stopWarning),
+                    PrimaryButtonText = L.Settings_ConfirmUpdateBtn,
+                    CloseButtonText = L.Dialog_Cancel,
                     XamlRoot = this.XamlRoot
                 };
 
@@ -650,13 +1058,13 @@ namespace AnywhereWinUI.Views
                     return;
                 }
 
-                var progressText = new TextBlock { Text = "准备下载...", Margin = new Thickness(0, 0, 0, 10) };
+                var progressText = new TextBlock { Text = L.Settings_PreparingDownload, Margin = new Thickness(0, 0, 0, 10) };
                 var progressBar = new ProgressBar { IsIndeterminate = true, Width = 300 };
                 var stackPanel = new StackPanel { Children = { progressText, progressBar } };
 
                 var progressDialog = new ContentDialog
                 {
-                    Title = "正在更新内核",
+                    Title = L.Settings_UpdatingCoreTitle,
                     Content = stackPanel,
                     XamlRoot = this.XamlRoot
                 };
@@ -684,14 +1092,14 @@ namespace AnywhereWinUI.Views
                     progressDialog.Hide();
                     await Task.Delay(50);
 
-                    SingboxVersionText.Text = $"当前版本: {GetLocalSingboxVersionText()}";
+                    RefreshCoreVersionUI();
 
-                    var reconnectNote = proxyRunning ? "\n\n代理已停止，请返回主界面重新连接。" : string.Empty;
+                    var reconnectNote = proxyRunning ? L.Settings_CoreReconnectNote : string.Empty;
                     var successDialog = new ContentDialog
                     {
-                        Title = "更新完成",
-                        Content = $"已成功更新至 {info.TagName}。{reconnectNote}",
-                        CloseButtonText = "确定",
+                        Title = L.Settings_UpdateDoneTitle,
+                        Content = string.Format(L.Settings_UpdateDoneFmt, info.TagName, reconnectNote),
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await successDialog.WithAppTheme().ShowAsync();
@@ -702,9 +1110,9 @@ namespace AnywhereWinUI.Views
                     await Task.Delay(50);
                     var errDialog = new ContentDialog
                     {
-                        Title = "更新失败",
+                        Title = L.Settings_UpdateFailTitle,
                         Content = ex.Message,
-                        CloseButtonText = "确定",
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await errDialog.WithAppTheme().ShowAsync();
@@ -714,9 +1122,9 @@ namespace AnywhereWinUI.Views
             {
                 var dialog = new ContentDialog
                 {
-                    Title = "检查更新失败",
-                    Content = $"错误信息: {ex.Message}",
-                    CloseButtonText = "确定",
+                    Title = L.Settings_CheckFailTitle,
+                    Content = string.Format(L.Settings_CheckFailFmt, ex.Message),
+                    CloseButtonText = L.Dialog_OK,
                     XamlRoot = this.XamlRoot
                 };
                 await dialog.WithAppTheme().ShowAsync();
@@ -724,14 +1132,14 @@ namespace AnywhereWinUI.Views
             finally
             {
                 CheckUpdateButton.IsEnabled = true;
-                CheckUpdateButton.Content = "检查更新";
+                CheckUpdateButton.Content = L.Settings_CheckUpdateBtnText;
             }
         }
 
         private async void CheckAppUpdateButton_Click(object sender, RoutedEventArgs e)
         {
             CheckAppUpdateButton.IsEnabled = false;
-            CheckAppUpdateButton.Content = "正在检查...";
+            CheckAppUpdateButton.Content = L.Settings_CheckingBtn;
 
             try
             {
@@ -743,9 +1151,9 @@ namespace AnywhereWinUI.Views
                 {
                     var dialog = new ContentDialog
                     {
-                        Title = "客户端检查更新",
-                        Content = $"当前客户端已是最新版本或网络无法访问。",
-                        CloseButtonText = "确定",
+                        Title = L.Settings_AppCheckTitle,
+                        Content = L.Settings_AppUpToDateMsg,
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await dialog.WithAppTheme().ShowAsync();
@@ -754,10 +1162,10 @@ namespace AnywhereWinUI.Views
 
                 var confirmDialog = new ContentDialog
                 {
-                    Title = "发现新版本",
-                    Content = $"是否将客户端更新至 {info.TagName}？\n这将会下载最新版本并自动重启应用。",
-                    PrimaryButtonText = "确认更新",
-                    CloseButtonText = "取消",
+                    Title = L.Settings_NewVerTitle,
+                    Content = string.Format(L.Settings_AppConfirmUpdateFmt, info.TagName),
+                    PrimaryButtonText = L.Settings_ConfirmUpdateBtn,
+                    CloseButtonText = L.Dialog_Cancel,
                     XamlRoot = this.XamlRoot
                 };
 
@@ -766,13 +1174,13 @@ namespace AnywhereWinUI.Views
                     return;
                 }
 
-                var progressText = new TextBlock { Text = "准备下载...", Margin = new Thickness(0, 0, 0, 10) };
+                var progressText = new TextBlock { Text = L.Settings_PreparingDownload, Margin = new Thickness(0, 0, 0, 10) };
                 var progressBar = new ProgressBar { IsIndeterminate = true, Width = 300 };
                 var stackPanel = new StackPanel { Children = { progressText, progressBar } };
 
                 var progressDialog = new ContentDialog
                 {
-                    Title = "正在更新客户端",
+                    Title = L.Settings_UpdatingAppTitle,
                     Content = stackPanel,
                     XamlRoot = this.XamlRoot
                 };
@@ -801,9 +1209,9 @@ namespace AnywhereWinUI.Views
 
                     var successDialog = new ContentDialog
                     {
-                        Title = "更新准备就绪",
-                        Content = $"新版本 {info.TagName} 下载并校验成功！\n\n点击“立即重启”后，当前应用将关闭并完成更新覆盖。",
-                        PrimaryButtonText = "立即重启",
+                        Title = L.Settings_AppReadyTitle,
+                        Content = string.Format(L.Settings_AppReadyFmt, info.TagName),
+                        PrimaryButtonText = L.Settings_RestartNowBtn,
                         XamlRoot = this.XamlRoot
                     };
                     
@@ -823,9 +1231,9 @@ namespace AnywhereWinUI.Views
                     await Task.Delay(50);
                     var errDialog = new ContentDialog
                     {
-                        Title = "更新失败",
+                        Title = L.Settings_UpdateFailTitle,
                         Content = ex.Message,
-                        CloseButtonText = "确定",
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await errDialog.WithAppTheme().ShowAsync();
@@ -835,9 +1243,9 @@ namespace AnywhereWinUI.Views
             {
                 var dialog = new ContentDialog
                 {
-                    Title = "检查更新失败",
-                    Content = $"错误信息: {ex.Message}",
-                    CloseButtonText = "确定",
+                    Title = L.Settings_CheckFailTitle,
+                    Content = string.Format(L.Settings_CheckFailFmt, ex.Message),
+                    CloseButtonText = L.Dialog_OK,
                     XamlRoot = this.XamlRoot
                 };
                 await dialog.WithAppTheme().ShowAsync();
@@ -845,12 +1253,18 @@ namespace AnywhereWinUI.Views
             finally
             {
                 CheckAppUpdateButton.IsEnabled = true;
-                CheckAppUpdateButton.Content = "检查更新";
+                CheckAppUpdateButton.Content = L.Settings_CheckUpdateBtnText;
             }
         }
 
         private async void ReplaceCoreButton_Click(object sender, RoutedEventArgs e)
         {
+            if (string.Equals(AppSession.Instance.CoreEngine, ShoesConfigBuilder.EngineShoes, StringComparison.OrdinalIgnoreCase))
+            {
+                await PickAndInstallLocalShoesAsync(showSuccessDialog: true);
+                return;
+            }
+
             // 使用 Win32 IFileOpenDialog 替代 WinUI3 FileOpenPicker：
             // 当应用以管理员权限运行时（TUN 模式需要 elevated 权限），
             // FileOpenPicker 会抛出 COMException 0x80004005。
@@ -858,9 +1272,89 @@ namespace AnywhereWinUI.Views
             var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance);
             var filePath = await Helpers.Win32FilePickerHelper.PickSingleFileAsync(
                 hwnd,
-                filters: [("可执行文件", "*.exe")],
-                title: "选择 sing-box 核心文件");
+                filters: [(L.Settings_ExeFilterName, "*.exe")],
+                title: L.Settings_SelectCoreTitle);
             if (filePath == null) return;
+
+            var targetPath = Services.CoreUpdateService.SingboxUserExePath;
+            if (string.Equals(Path.GetFullPath(filePath), Path.GetFullPath(targetPath), StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            // 替换前先校验所选 exe 是否为合法可运行的 sing-box 内核
+            var probe = await Task.Run(() => Services.CoreUpdateService.ProbeSingboxExecutable(filePath));
+            if (!probe.IsValid)
+            {
+                var invalidDialog = new ContentDialog
+                {
+                    Title = L.Settings_InvalidCoreTitle,
+                    Content = string.Format(L.Settings_InvalidCoreFmt, probe.VersionDisplay),
+                    CloseButtonText = L.Dialog_OK,
+                    XamlRoot = this.XamlRoot
+                };
+                await invalidDialog.WithAppTheme().ShowAsync();
+                return;
+            }
+
+            var isRunning = CoreManager.Instance.IsRunning;
+            if (isRunning)
+            {
+                await CoreManager.Instance.StopAsync();
+                await Task.Delay(500);
+            }
+
+            // 确保无残留 sing-box 进程占用文件锁
+            try
+            {
+                foreach (var p in Process.GetProcessesByName("sing-box"))
+                {
+                    try { p.Kill(); } catch { }
+                }
+            }
+            catch { }
+
+            try
+            {
+                var dir = Path.GetDirectoryName(targetPath);
+                if (dir != null && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                File.Copy(filePath, targetPath, overwrite: true);
+
+                RefreshCoreVersionUI();
+
+                var extra115Note = (probe.NumericVersion != null && probe.NumericVersion >= new Version(1, 15, 0))
+                    ? L.Settings_CoreReplace115Note
+                    : string.Empty;
+
+                var dialog = new ContentDialog
+                {
+                    Title = L.Settings_CoreReplaceOkTitle,
+                    Content = string.Format(L.Settings_CoreReplaceOkFmt, probe.VersionDisplay, Path.GetFileName(filePath), extra115Note),
+                    CloseButtonText = L.Dialog_OK,
+                    XamlRoot = this.XamlRoot
+                };
+                await dialog.WithAppTheme().ShowAsync();
+            }
+            catch (Exception ex)
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = L.Settings_CoreReplaceFailTitle,
+                    Content = string.Format(L.Settings_CoreReplaceFailFmt, ex.Message),
+                    CloseButtonText = L.Dialog_OK,
+                    XamlRoot = this.XamlRoot
+                };
+                await dialog.WithAppTheme().ShowAsync();
+            }
+        }
+
+        private async void RestoreCoreButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (!Services.CoreUpdateService.HasBundledBackup) return;
 
             var isRunning = CoreManager.Instance.IsRunning;
             if (isRunning)
@@ -871,24 +1365,35 @@ namespace AnywhereWinUI.Views
 
             try
             {
-                var targetPath = Path.Combine(AppContext.BaseDirectory, "Assets", "sing-box.exe");
-
-                var dir = Path.GetDirectoryName(targetPath);
-                if (dir != null && !Directory.Exists(dir))
+                foreach (var p in Process.GetProcessesByName("sing-box"))
                 {
-                    Directory.CreateDirectory(dir);
+                    try { p.Kill(); } catch { }
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (File.Exists(Services.CoreUpdateService.SingboxUserExePath))
+                {
+                    File.Delete(Services.CoreUpdateService.SingboxUserExePath);
+                }
+                if (File.Exists(Services.CoreUpdateService.BundledBackupExePath))
+                {
+                    if (!File.Exists(Services.CoreUpdateService.SingboxBundledExePath))
+                    {
+                        File.Copy(Services.CoreUpdateService.BundledBackupExePath, Services.CoreUpdateService.SingboxBundledExePath, overwrite: true);
+                    }
+                    try { File.Delete(Services.CoreUpdateService.BundledBackupExePath); } catch { }
                 }
 
-                File.Copy(filePath, targetPath, overwrite: true);
-
-                var ver = GetLocalSingboxVersionText();
-                SingboxVersionText.Text = $"当前版本: {ver}";
+                RefreshCoreVersionUI();
 
                 var dialog = new ContentDialog
                 {
-                    Title = "内核替换成功",
-                    Content = $"已成功替换内核驱动文件为:\n{System.IO.Path.GetFileName(filePath)}\n\n请返回仪表盘重新连接代理以应用最新内核。",
-                    CloseButtonText = "确定",
+                    Title = L.Settings_CoreRestoredTitle,
+                    Content = string.Format(L.Settings_CoreRestoredFmt, GetLocalSingboxVersionText(), isRunning ? L.Settings_CoreRestoredReconnect : string.Empty),
+                    CloseButtonText = L.Dialog_OK,
                     XamlRoot = this.XamlRoot
                 };
                 await dialog.WithAppTheme().ShowAsync();
@@ -897,9 +1402,9 @@ namespace AnywhereWinUI.Views
             {
                 var dialog = new ContentDialog
                 {
-                    Title = "内核替换失败",
-                    Content = $"覆盖内核文件时发生错误（可能文件被系统锁定占用）：\n{ex.Message}",
-                    CloseButtonText = "确定",
+                    Title = L.Settings_CoreRestoreFailTitle,
+                    Content = ex.Message,
+                    CloseButtonText = L.Dialog_OK,
                     XamlRoot = this.XamlRoot
                 };
                 await dialog.WithAppTheme().ShowAsync();
@@ -917,9 +1422,9 @@ namespace AnywhereWinUI.Views
 
                 var dialog = new ContentDialog
                 {
-                    Title = "重置成功",
-                    Content = "新手引导已重置并唤起！",
-                    CloseButtonText = "确定",
+                    Title = L.Settings_ResetOnboardOkTitle,
+                    Content = L.Settings_ResetOnboardOkMsg,
+                    CloseButtonText = L.Dialog_OK,
                     XamlRoot = this.XamlRoot
                 };
                 await dialog.WithAppTheme().ShowAsync();
@@ -928,9 +1433,9 @@ namespace AnywhereWinUI.Views
             {
                 var errDialog = new ContentDialog
                 {
-                    Title = "发生错误",
+                    Title = L.Settings_ErrorTitle,
                     Content = ex.ToString(),
-                    CloseButtonText = "确定",
+                    CloseButtonText = L.Dialog_OK,
                     XamlRoot = this.XamlRoot
                 };
                 await errDialog.WithAppTheme().ShowAsync();
@@ -980,9 +1485,9 @@ namespace AnywhereWinUI.Views
 
                 var dialog = new ContentDialog
                 {
-                    Title = "Geo 更新成功",
-                    Content = "最新路由数据 (geosite-cn.srs, geoip-cn.srs, geosite-category-ads-all.srs) 已经更新完成！\n若目前正在连接状态，请在仪表盘重新连接代理以使最新规则生效。",
-                    CloseButtonText = "确定",
+                    Title = L.Settings_GeoOkTitle,
+                    Content = L.Settings_GeoOkMsg,
+                    CloseButtonText = L.Dialog_OK,
                     XamlRoot = this.XamlRoot
                 };
                 await dialog.WithAppTheme().ShowAsync();
@@ -991,9 +1496,9 @@ namespace AnywhereWinUI.Views
             {
                 var errDialog = new ContentDialog
                 {
-                    Title = "Geo 更新失败",
-                    Content = "下载数据时发生错误 (请检查网络): \n" + ex.Message,
-                    CloseButtonText = "确定",
+                    Title = L.Settings_GeoFailTitle,
+                    Content = L.Settings_GeoFailPrefix + ex.Message,
+                    CloseButtonText = L.Dialog_OK,
                     XamlRoot = this.XamlRoot
                 };
                 await errDialog.WithAppTheme().ShowAsync();
@@ -1042,9 +1547,11 @@ namespace AnywhereWinUI.Views
             }
             catch (Exception ex)
             {
-                var proxyText = string.IsNullOrWhiteSpace(proxyUrl) ? "未使用本地代理" : $"使用本地代理 {proxyUrl}";
+                var proxyText = string.IsNullOrWhiteSpace(proxyUrl)
+                    ? L.Settings_GeoNoProxy
+                    : string.Format(L.Settings_GeoWithProxyFmt, proxyUrl);
                 throw new InvalidOperationException(
-                    $"下载 {fileName} 失败。\nURL: {url}\n{proxyText}\n原因: {ex.Message}",
+                    string.Format(L.Settings_GeoDownloadErrFmt, fileName, url, proxyText, ex.Message),
                     ex);
             }
         }
@@ -1487,12 +1994,10 @@ namespace AnywhereWinUI.Views
 
         private async void TailscaleStateDirBrowse_Click(object sender, RoutedEventArgs e)
         {
-            var picker = new Windows.Storage.Pickers.FolderPicker();
-            picker.SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary;
-            picker.FileTypeFilter.Add("*");
-
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance);
-            WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+            var picker = new Microsoft.Windows.Storage.Pickers.FolderPicker(MainWindow.Instance!.AppWindow.Id)
+            {
+                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary
+            };
 
             var folder = await picker.PickSingleFolderAsync();
             if (folder != null)
@@ -1548,6 +2053,14 @@ namespace AnywhereWinUI.Views
 
             visual.StartAnimation("Scale.X", scaleX);
             visual.StartAnimation("Scale.Y", scaleY);
+        }
+
+        private void MixedPortInput_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (sender is NumberBox nb && double.IsNaN(nb.Value))
+            {
+                nb.Value = ViewModel.MixedPort;
+            }
         }
     }
 }

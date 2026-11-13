@@ -17,69 +17,79 @@
 
         <!-- Header -->
         <StackPanel Grid.Row="0" Margin="0,0,0,16" Spacing="4">
-            <TextBlock Text="请求日志" FontSize="20" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
-            <TextBlock Text="查看本地代理核心的实时流转日志与系统状态" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+            <TextBlock x:Uid="Logs_Title" Text="请求日志" FontSize="20" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+            <TextBlock x:Uid="Logs_Subtitle" Text="查看本地代理核心的实时流转日志与系统状态" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
         </StackPanel>
 
-        <!-- Log Content Board -->
+        <!-- Log Content Board (Virtualized ListView keeps only ~20 visible rows in XAML memory instead of 500) -->
         <Border Grid.Row="1" 
                 Background="Transparent" 
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                 BorderThickness="1" 
                 CornerRadius="12">
-            <ScrollViewer x:Name="LogScrollViewer"
-                          Padding="0"
-                          VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Auto">
-                <ItemsControl ItemsSource="{x:Bind ViewModel.LogEntries, Mode=OneWay}" Margin="0,16,0,16">
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate x:DataType="models:LogEntry">
-                            <Grid Padding="16,4,16,4" ColumnSpacing="16" Background="Transparent">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" MinWidth="70"/>
-                                    <ColumnDefinition Width="Auto" MinWidth="54"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
+            <ListView x:Name="LogListView"
+                      ItemsSource="{x:Bind ViewModel.LogEntries, Mode=OneWay}"
+                      SelectionMode="None"
+                      ShowsScrollingPlaceholders="False"
+                      Padding="0,12">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                        <Setter Property="Padding" Value="16,3"/>
+                        <Setter Property="MinHeight" Value="26"/>
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="models:LogEntry">
+                        <Grid ColumnSpacing="16" Background="Transparent">
+                            <Grid.ContextFlyout>
+                                <MenuFlyout>
+                                    <MenuFlyoutItem x:Uid="Logs_CopyLineItem" Text="复制此行" Icon="Copy" Click="CopySingleLogLine_Click"/>
+                                </MenuFlyout>
+                            </Grid.ContextFlyout>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" MinWidth="70"/>
+                                <ColumnDefinition Width="Auto" MinWidth="54"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
 
-                                <!-- Time -->
-                                <TextBlock Grid.Column="0" 
-                                           Text="{x:Bind Time}" 
-                                           Visibility="{x:Bind TimeVisibility}"
-                                           Foreground="{ThemeResource TextFillColorTertiaryBrush}" 
-                                           FontFamily="Cascadia Code, Consolas, Courier New" 
-                                           FontSize="12" 
-                                           VerticalAlignment="Top"
-                                           Margin="0,2,0,0"/>
+                            <!-- Time -->
+                            <TextBlock Grid.Column="0" 
+                                       Text="{x:Bind Time}" 
+                                       Visibility="{x:Bind TimeVisibility}"
+                                       Foreground="{ThemeResource TextFillColorTertiaryBrush}" 
+                                       FontFamily="Cascadia Code, Consolas, Courier New" 
+                                       FontSize="12" 
+                                       VerticalAlignment="Top"
+                                       Margin="0,2,0,0"/>
 
-                                <!-- Level Badge -->
-                                <Border Grid.Column="1"
-                                        Background="{x:Bind LevelBgBrush}"
-                                        CornerRadius="6"
-                                        Padding="8,3"
-                                        VerticalAlignment="Top">
-                                    <TextBlock Text="{x:Bind Level}" 
-                                               Foreground="{x:Bind LevelTextBrush}" 
-                                               FontSize="11" 
-                                               FontWeight="Bold" 
-                                               HorizontalAlignment="Center"/>
-                                </Border>
+                            <!-- Level Badge -->
+                            <Border Grid.Column="1"
+                                    Background="{x:Bind LevelBgBrush, Mode=OneWay}"
+                                    CornerRadius="6"
+                                    Padding="8,3"
+                                    VerticalAlignment="Top">
+                                <TextBlock Text="{x:Bind Level}" 
+                                           Foreground="{x:Bind LevelTextBrush, Mode=OneWay}" 
+                                           FontSize="11" 
+                                           FontWeight="Bold" 
+                                           HorizontalAlignment="Center"/>
+                            </Border>
 
-                                <!-- Message -->
-                                <TextBlock Grid.Column="2" 
-                                           Text="{x:Bind Message}" 
-                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" 
-                                           FontFamily="Cascadia Code, Consolas, Courier New" 
-                                           FontSize="12" 
-                                           TextWrapping="Wrap"
-                                           IsTextSelectionEnabled="True"
-                                           LineHeight="20"
-                                           VerticalAlignment="Top"
-                                           Margin="0,1,0,0"/>
-                            </Grid>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
-            </ScrollViewer>
+                            <!-- Message -->
+                            <TextBlock Grid.Column="2" 
+                                       Text="{x:Bind Message}" 
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" 
+                                       FontFamily="Cascadia Code, Consolas, Courier New" 
+                                       FontSize="12" 
+                                       TextWrapping="Wrap"
+                                       LineHeight="20"
+                                       VerticalAlignment="Top"
+                                       Margin="0,1,0,0"/>
+                        </Grid>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
         </Border>
 
         <!-- Toolbar bottom -->
@@ -87,15 +97,15 @@
             <!-- Left status info -->
             <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
                 <Ellipse x:Name="StatusDot" Width="8" Height="8" VerticalAlignment="Center" Fill="{x:Bind ViewModel.StatusDotFill, Mode=OneWay}"/>
-                <TextBlock x:Name="StatusText" Text="{x:Bind ViewModel.StatusText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource SystemControlPageTextBaseMediumBrush}"/>
-                <TextBlock x:Name="LineCountText" Text="{x:Bind ViewModel.LineCountText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource SystemControlPageTextBaseMediumBrush}"/>
+                <TextBlock x:Name="StatusText" Text="{x:Bind ViewModel.StatusText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                <TextBlock x:Name="LineCountText" Text="{x:Bind ViewModel.LineCountText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
             </StackPanel>
 
             <!-- Right controls -->
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                <ToggleButton x:Name="AutoScrollToggle" IsChecked="{x:Bind ViewModel.AutoScroll, Mode=TwoWay}" Content="自动滚动" FontSize="12" Padding="12,6"/>
-                <Button x:Name="CopyButton" Content="复制全部" FontSize="12" Padding="12,6" Command="{x:Bind ViewModel.CopyLogsCommand}"/>
-                <Button x:Name="ClearButton" Content="清除缓存" FontSize="12" Padding="12,6" Command="{x:Bind ViewModel.ClearLogsCommand}"/>
+                <ToggleButton x:Name="AutoScrollToggle" x:Uid="Logs_AutoScrollBtn" IsChecked="{x:Bind ViewModel.AutoScroll, Mode=TwoWay}" Content="自动滚动" FontSize="12" Padding="12,6"/>
+                <Button x:Name="CopyButton" x:Uid="Logs_CopyAllBtn" Content="复制全部" FontSize="12" Padding="12,6" Command="{x:Bind ViewModel.CopyLogsCommand}"/>
+                <Button x:Name="ClearButton" x:Uid="Logs_ClearBtn" Content="清除缓存" FontSize="12" Padding="12,6" Command="{x:Bind ViewModel.ClearLogsCommand}"/>
             </StackPanel>
         </Grid>
     </Grid>

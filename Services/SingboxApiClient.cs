@@ -26,13 +26,21 @@ namespace AnywhereWinUI.Services
         public string DestinationIP { get; set; } = string.Empty;
 
         [JsonPropertyName("sourcePort")]
+        [JsonConverter(typeof(FlexibleStringJsonConverter))]
         public string SourcePort { get; set; } = string.Empty;
 
         [JsonPropertyName("destinationPort")]
+        [JsonConverter(typeof(FlexibleStringJsonConverter))]
         public string DestinationPort { get; set; } = string.Empty;
 
         [JsonPropertyName("host")]
         public string Host { get; set; } = string.Empty;
+
+        [JsonPropertyName("process")]
+        public string Process { get; set; } = string.Empty;
+
+        [JsonPropertyName("processPath")]
+        public string ProcessPath { get; set; } = string.Empty;
     }
 
     public class ClashConnectionNode
@@ -50,6 +58,7 @@ namespace AnywhereWinUI.Services
         public long Download { get; set; }
 
         [JsonPropertyName("start")]
+        [JsonConverter(typeof(FlexibleDateTimeJsonConverter))]
         public DateTime Start { get; set; }
 
         [JsonPropertyName("chains")]
@@ -90,27 +99,36 @@ namespace AnywhereWinUI.Services
         };
 
         private CancellationTokenSource? _cts;
-        private bool _isRunning;
+        private bool _isRunning = true;
 
         public event EventHandler<ClashConnectionsMessage>? ConnectionsUpdated;
         public event EventHandler<Exception>? OnError;
 
         private SingboxApiClient() { }
 
-        public Task StartAsync()
+        public async Task StartAsync()
         {
-            if (_isRunning) return Task.CompletedTask;
-
-            // 仅在核心运行时才启动轮询
-            if (!CoreManager.Instance.IsRunning)
-                return Task.CompletedTask;
-
-            _cts?.Cancel();
-            _cts = new CancellationTokenSource();
             _isRunning = true;
 
-            _ = Task.Run(() => PollLoopAsync(_cts.Token));
-            return Task.CompletedTask;
+            // 仅在核心运行时才可拉取初始快照
+            if (!CoreManager.Instance.IsRunning)
+                return;
+
+            // CoreManager.StartStatsPolling() already polls /connections every 1s and calls
+            // PublishConnectionsSnapshot(). Trigger one immediate snapshot here so ConnectionsPage
+            // renders immediately upon navigation without starting a duplicate 1s poll loop.
+            try
+            {
+                var snapshot = await FetchConnectionsAsync().ConfigureAwait(false);
+                if (snapshot != null && _isRunning)
+                {
+                    ConnectionsUpdated?.Invoke(this, snapshot);
+                }
+            }
+            catch
+            {
+                // Ignore transient startup error; CoreManager's 1s loop will deliver subsequent ticks
+            }
         }
 
         public Task StopAsync()
@@ -121,21 +139,33 @@ namespace AnywhereWinUI.Services
             return Task.CompletedTask;
         }
 
+        internal void PublishConnectionsSnapshot(ClashConnectionsMessage message)
+        {
+            if (!_isRunning || !MainWindow.IsVisibleToUser || ConnectionsUpdated == null) return;
+            ConnectionsUpdated.Invoke(this, message);
+        }
+
         /// <summary>
         /// One-shot fetch of /connections (includes downloadTotal/uploadTotal).
-        /// Used by CoreManager traffic stats and the connections poll loop.
+        /// Streams UTF-8 JSON directly without allocating intermediate full-payload strings (0 LOH).
         /// </summary>
         public async Task<ClashConnectionsMessage?> FetchConnectionsAsync(CancellationToken token = default)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, ConnectionsUrl);
             ApplyAuth(request);
 
-            using var response = await _httpClient.SendAsync(request, token).ConfigureAwait(false);
+            using var response = await _httpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
                 return null;
 
-            var json = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
-            var message = JsonSerializer.Deserialize(json, AnywhereWinUI.Models.AppJsonContext.Default.ClashConnectionsMessage);
+            await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            var message = await JsonSerializer.DeserializeAsync(
+                stream,
+                AnywhereWinUI.Models.AppJsonContext.Default.ClashConnectionsMessage,
+                token).ConfigureAwait(false);
             if (message != null)
                 message.Connections ??= new List<ClashConnectionNode>();
             return message;
@@ -169,51 +199,90 @@ namespace AnywhereWinUI.Services
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
         }
 
-        private async Task PollLoopAsync(CancellationToken token)
+        public async Task<bool> CloseConnectionAsync(string id, CancellationToken token = default)
         {
-            // 等待 sing-box 完全启动后再开始轮询
-            await Task.Delay(500, token).ConfigureAwait(false);
-
-            while (!token.IsCancellationRequested && _isRunning)
+            if (string.IsNullOrWhiteSpace(id)) return false;
+            try
             {
-                try
-                {
-                    var message = await FetchConnectionsAsync(token).ConfigureAwait(false);
-                    if (message != null)
-                        ConnectionsUpdated?.Invoke(this, message);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (HttpRequestException ex)
-                {
-                    // sing-box 尚未就绪或已停止，静默等待，不触发 OnError
-                    Debug.WriteLine($"[SingboxApiClient] HTTP poll error (core may not be ready): {ex.Message}");
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"[SingboxApiClient] Poll error: {ex.Message}");
-                    OnError?.Invoke(this, ex);
-                }
-
-                // 每秒轮询一次
-                try
-                {
-                    await Task.Delay(1000, token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
+                using var request = new HttpRequestMessage(HttpMethod.Delete, $"{ConnectionsUrl}/{Uri.EscapeDataString(id)}");
+                ApplyAuth(request);
+                using var response = await _httpClient.SendAsync(request, token).ConfigureAwait(false);
+                return response.IsSuccessStatusCode;
             }
+            catch
+            {
+                return false;
+            }
+        }
 
-            _isRunning = false;
+        public async Task<bool> CloseAllConnectionsAsync(CancellationToken token = default)
+        {
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Delete, ConnectionsUrl);
+                ApplyAuth(request);
+                using var response = await _httpClient.SendAsync(request, token).ConfigureAwait(false);
+                return response.IsSuccessStatusCode;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public void Dispose()
         {
             _ = StopAsync();
+        }
+    }
+
+    /// <summary>
+    /// Allows Clash API fields such as sourcePort / destinationPort to deserialize cleanly
+    /// whether the active core serializes them as JSON strings ("443") or JSON numbers (443).
+    /// </summary>
+    internal sealed class FlexibleStringJsonConverter : JsonConverter<string>
+    {
+        public override string Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            return reader.TokenType switch
+            {
+                JsonTokenType.String => reader.GetString() ?? string.Empty,
+                JsonTokenType.Number => reader.TryGetInt64(out var n) ? n.ToString() : string.Empty,
+                JsonTokenType.True => "true",
+                JsonTokenType.False => "false",
+                _ => string.Empty
+            };
+        }
+
+        public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options)
+        {
+            writer.WriteStringValue(value);
+        }
+    }
+
+    internal sealed class FlexibleDateTimeJsonConverter : JsonConverter<DateTime>
+    {
+        public override DateTime Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            if (reader.TokenType == JsonTokenType.String)
+            {
+                if (reader.TryGetDateTime(out var dt)) return dt;
+                var raw = reader.GetString();
+                if (!string.IsNullOrEmpty(raw) && DateTimeOffset.TryParse(raw, out var dto))
+                    return dto.LocalDateTime;
+            }
+            else if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out var unix))
+            {
+                return unix > 10_000_000_000L
+                    ? DateTimeOffset.FromUnixTimeMilliseconds(unix).LocalDateTime
+                    : DateTimeOffset.FromUnixTimeSeconds(unix).LocalDateTime;
+            }
+            return DateTime.Now;
+        }
+
+        public override void Write(Utf8JsonWriter writer, DateTime value, JsonSerializerOptions options)
+        {
+            writer.WriteStringValue(value);
         }
     }
 }

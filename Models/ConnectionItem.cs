@@ -1,78 +1,225 @@
 using System;
+using System.Net;
 using CommunityToolkit.Mvvm.ComponentModel;
-using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI;
+using AnywhereWinUI.Helpers;
 
 namespace AnywhereWinUI.Models
 {
+    public partial class AppTrafficItem : ObservableObject
+    {
+        [ObservableProperty]
+        private string appName = string.Empty;
+
+        [ObservableProperty]
+        private string primaryHost = string.Empty;
+
+        [ObservableProperty]
+        private int connectionCount;
+
+        [ObservableProperty]
+        private string connectionCountText = string.Empty;
+
+        [ObservableProperty]
+        private long totalBytes;
+
+        [ObservableProperty]
+        private string totalBytesText = "0 B";
+
+        [ObservableProperty]
+        private long currentRateBytes;
+
+        [ObservableProperty]
+        private string rateText = "—";
+
+        [ObservableProperty]
+        private double sharePercentage;
+
+        [ObservableProperty]
+        private bool isSelectedFilter;
+
+        [ObservableProperty]
+        private bool canAddProcessRule;
+    }
+
     public partial class ConnectionItem : ObservableObject
     {
         [ObservableProperty]
         private string id = string.Empty;
 
         [ObservableProperty]
-        private string type; // TCP, UDP, HTTP, HTTPS, WS
+        private string type = string.Empty; // TCP, UDP, HTTP, HTTPS, WS
 
         [ObservableProperty]
-        private string host; // Target URL or IP
+        private string processName = string.Empty; // e.g. "chrome.exe"
 
         [ObservableProperty]
-        private string status; // e.g. "进行中", "200 OK", "Timeout"
+        private string host = string.Empty; // Target URL or IP:Port
 
         [ObservableProperty]
-        private string rule; // e.g. "Proxy", "Direct", "Reject"
+        private string rawHost = string.Empty; // Domain without port
 
         [ObservableProperty]
-        private string node; // Node name, e.g. "🇺🇸 US-01"
+        private string siteDomain = string.Empty; // Base registrable domain, e.g. "openai.com"
 
         [ObservableProperty]
-        private string duration; // e.g. "120ms"
+        private string rawIp = string.Empty; // Destination IP
 
         [ObservableProperty]
-        private string size; // e.g. "1.2KB"
+        private string status = string.Empty; // e.g. "进行中", "Active"
 
         [ObservableProperty]
-        private SolidColorBrush badgeBackground;
+        private string rule = string.Empty; // e.g. "Proxy", "Direct", "Reject"
 
         [ObservableProperty]
-        private SolidColorBrush badgeForeground;
+        private string node = string.Empty; // Node name, e.g. "🇺🇸 US-01"
 
         [ObservableProperty]
-        private SolidColorBrush statusForeground;
+        private string duration = string.Empty; // e.g. "12s"
 
-        public ConnectionItem(string id, string type, string host, string status, string rule, string node, string duration, string size)
+        [ObservableProperty]
+        private string size = string.Empty; // e.g. "1.2 KB"
+
+        [ObservableProperty]
+        private string rateText = "—"; // e.g. "1.4 MB/s"
+
+        public long TotalBytes { get; private set; }
+        public long CurrentRateBytes { get; private set; }
+        private long _lastPollBytes = -1;
+        private long _lastPollTickMs;
+
+        public bool HasProcess =>
+            !string.IsNullOrWhiteSpace(ProcessName) &&
+            !string.Equals(ProcessName, "—", StringComparison.Ordinal) &&
+            !string.Equals(ProcessName, L.Conn_UnknownApp, StringComparison.OrdinalIgnoreCase);
+
+        public bool HasDistinctSubdomain =>
+            !string.IsNullOrWhiteSpace(RawHost) &&
+            !string.IsNullOrWhiteSpace(SiteDomain) &&
+            !string.Equals(RawHost, SiteDomain, StringComparison.OrdinalIgnoreCase);
+
+        [ObservableProperty]
+        private SolidColorBrush badgeBackground = _lightNeutralBg;
+
+        [ObservableProperty]
+        private SolidColorBrush badgeForeground = _lightNeutralFg;
+
+        [ObservableProperty]
+        private SolidColorBrush statusForeground = _lightNeutralFg;
+
+        // Pre-allocated theme-aware semantic brushes (zero per-tick GC allocation)
+        private static readonly SolidColorBrush _lightSuccessFg  = new(Windows.UI.Color.FromArgb(255,  15, 123,  15));
+        private static readonly SolidColorBrush _lightSuccessBg  = new(Windows.UI.Color.FromArgb( 28,  15, 123,  15));
+        private static readonly SolidColorBrush _darkSuccessFg   = new(Windows.UI.Color.FromArgb(255, 108, 203,  95));
+        private static readonly SolidColorBrush _darkSuccessBg   = new(Windows.UI.Color.FromArgb( 38, 108, 203,  95));
+
+        private static readonly SolidColorBrush _lightAccentFg   = new(Windows.UI.Color.FromArgb(255,   0,  95, 184));
+        private static readonly SolidColorBrush _lightAccentBg   = new(Windows.UI.Color.FromArgb( 28,   0,  95, 184));
+        private static readonly SolidColorBrush _darkAccentFg    = new(Windows.UI.Color.FromArgb(255,  96, 205, 255));
+        private static readonly SolidColorBrush _darkAccentBg    = new(Windows.UI.Color.FromArgb( 38,  96, 205, 255));
+
+        private static readonly SolidColorBrush _lightCautionFg  = new(Windows.UI.Color.FromArgb(255, 157,  93,   0));
+        private static readonly SolidColorBrush _lightCautionBg  = new(Windows.UI.Color.FromArgb( 30, 157,  93,   0));
+        private static readonly SolidColorBrush _darkCautionFg   = new(Windows.UI.Color.FromArgb(255, 252, 225,   0));
+        private static readonly SolidColorBrush _darkCautionBg   = new(Windows.UI.Color.FromArgb( 36, 252, 225,   0));
+
+        private static readonly SolidColorBrush _lightCriticalFg = new(Windows.UI.Color.FromArgb(255, 196,  43,  28));
+        private static readonly SolidColorBrush _lightCriticalBg = new(Windows.UI.Color.FromArgb( 28, 196,  43,  28));
+        private static readonly SolidColorBrush _darkCriticalFg  = new(Windows.UI.Color.FromArgb(255, 255, 153, 164));
+        private static readonly SolidColorBrush _darkCriticalBg  = new(Windows.UI.Color.FromArgb( 38, 255, 153, 164));
+
+        private static readonly SolidColorBrush _lightPurpleFg   = new(Windows.UI.Color.FromArgb(255, 109,  40, 217));
+        private static readonly SolidColorBrush _lightPurpleBg   = new(Windows.UI.Color.FromArgb( 28, 109,  40, 217));
+        private static readonly SolidColorBrush _darkPurpleFg    = new(Windows.UI.Color.FromArgb(255, 196, 181, 253));
+        private static readonly SolidColorBrush _darkPurpleBg    = new(Windows.UI.Color.FromArgb( 38, 139,  92, 246));
+
+        private static readonly SolidColorBrush _lightNeutralFg  = new(Windows.UI.Color.FromArgb(255,  96, 103, 112));
+        private static readonly SolidColorBrush _lightNeutralBg  = new(Windows.UI.Color.FromArgb( 28,  96, 103, 112));
+        private static readonly SolidColorBrush _darkNeutralFg   = new(Windows.UI.Color.FromArgb(255, 161, 168, 179));
+        private static readonly SolidColorBrush _darkNeutralBg   = new(Windows.UI.Color.FromArgb( 38, 161, 168, 179));
+
+        public ConnectionItem(
+            string id,
+            string type,
+            string processName,
+            string host,
+            string rawHost,
+            string rawIp,
+            string status,
+            string rule,
+            string node,
+            string duration,
+            string size)
         {
             Id = id;
             Type = type;
+            ProcessName = string.IsNullOrWhiteSpace(processName) ? L.Conn_UnknownApp : processName;
             Host = host;
+            RawHost = rawHost;
+            SiteDomain = ExtractSiteDomain(rawHost);
+            RawIp = rawIp;
             Status = status;
             Rule = rule;
             Node = node;
             Duration = duration;
             Size = size;
 
-            // Set badge colors based on type
-            UpdateBadgeColors(type);
-
-            // Set status colors based on status
-            UpdateStatusColors(status);
+            RefreshThemeColors();
         }
 
-        public void UpdateFrom(Services.ClashConnectionNode nodeData)
+        public void RefreshThemeColors()
         {
+            bool isDark = ContentDialogExtensions.IsDarkThemeActive();
+            UpdateBadgeColors(Type ?? string.Empty, isDark);
+            UpdateStatusColors(Status ?? string.Empty, isDark);
+        }
+
+        public void UpdateFrom(Services.ClashConnectionNode nodeData, string? resolvedProcessName = null)
+        {
+            if (!string.IsNullOrWhiteSpace(resolvedProcessName) &&
+                (string.IsNullOrWhiteSpace(ProcessName) || ProcessName == L.Conn_UnknownApp))
+            {
+                ProcessName = resolvedProcessName;
+            }
+
             long totalBytes = nodeData.Download + nodeData.Upload;
-            Size = FormatBytes(totalBytes);
-            
-            var durationSpan = DateTime.Now - nodeData.Start.ToLocalTime();
-            Duration = $"{(int)durationSpan.TotalSeconds}s";
+            long nowTick = Environment.TickCount64;
 
-            // If you want to update other fields you can do it here
-            // Note: Since we use [ObservableProperty], setting these automatically fires PropertyChanged.
+            if (_lastPollBytes >= 0 && nowTick > _lastPollTickMs)
+            {
+                long deltaBytes = Math.Max(0, totalBytes - _lastPollBytes);
+                double elapsedSec = Math.Max(0.25, (nowTick - _lastPollTickMs) / 1000.0);
+                CurrentRateBytes = (long)(deltaBytes / elapsedSec);
+            }
+            else
+            {
+                CurrentRateBytes = 0;
+            }
+
+            _lastPollBytes = totalBytes;
+            _lastPollTickMs = nowTick;
+            TotalBytes = totalBytes;
+
+            Size = FormatBytes(totalBytes);
+            RateText = CurrentRateBytes > 0 ? $"{FormatBytes(CurrentRateBytes)}/s" : "—";
+
+            var durationSpan = DateTime.Now - nodeData.Start.ToLocalTime();
+            int totalSec = Math.Max(0, (int)durationSpan.TotalSeconds);
+            Duration = FormatDuration(totalSec);
         }
 
-        private static string FormatBytes(long bytes)
+        public static string FormatDuration(int totalSeconds)
         {
+            if (totalSeconds < 60)
+                return $"{totalSeconds}s";
+            if (totalSeconds < 3600)
+                return $"{totalSeconds / 60}m {totalSeconds % 60:D2}s";
+            return $"{totalSeconds / 3600}h {(totalSeconds % 3600) / 60:D2}m";
+        }
+
+        public static string FormatBytes(long bytes)
+        {
+            if (bytes <= 0) return "0 B";
             string[] suffixes = { "B", "KB", "MB", "GB", "TB" };
             int counter = 0;
             decimal number = bytes;
@@ -82,72 +229,79 @@ namespace AnywhereWinUI.Models
                 counter++;
                 if (counter >= suffixes.Length - 1) break;
             }
-            return $"{number:n1} {suffixes[counter]}";
+            return counter == 0 ? $"{(long)number} B" : $"{number:n1} {suffixes[counter]}";
         }
 
-        private void UpdateBadgeColors(string type)
+        public static string ExtractSiteDomain(string? host)
         {
-            // BUG-11/DESIGN-8 fix: 使用语义颜色 token，跟随深浅主题自动变化
-            // 底色使用半透明 accent 语义色；前景使用对应强调色
-            string fgKey;
-            switch (type.ToUpper())
+            if (string.IsNullOrWhiteSpace(host))
+                return string.Empty;
+
+            string clean = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (IPAddress.TryParse(clean, out _))
+                return string.Empty;
+
+            var parts = clean.Split('.', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length <= 2)
+                return clean;
+
+            string sld = parts[^2];
+            string tld = parts[^1];
+            if (tld.Length == 2 && parts.Length >= 3 &&
+                (sld == "co" || sld == "com" || sld == "org" || sld == "net" || sld == "edu" || sld == "gov" || sld == "ac"))
+            {
+                return $"{parts[^3]}.{sld}.{tld}";
+            }
+
+            return $"{sld}.{tld}";
+        }
+
+        private void UpdateBadgeColors(string type, bool isDark)
+        {
+            switch (type.ToUpperInvariant())
             {
                 case "HTTP":
                 case "GET":
-                    fgKey = "SystemFillColorSuccessBrush"; // 绿色
+                    BadgeForeground = isDark ? _darkSuccessFg : _lightSuccessFg;
+                    BadgeBackground = isDark ? _darkSuccessBg : _lightSuccessBg;
                     break;
                 case "HTTPS":
                 case "POST":
-                    fgKey = "AccentTextFillColorPrimaryBrush"; // 蓝色 accent
+                    BadgeForeground = isDark ? _darkAccentFg : _lightAccentFg;
+                    BadgeBackground = isDark ? _darkAccentBg : _lightAccentBg;
                     break;
                 case "TCP":
                 case "PUT":
-                    fgKey = "SystemFillColorCautionBrush"; // 琥珀色
+                    BadgeForeground = isDark ? _darkCautionFg : _lightCautionFg;
+                    BadgeBackground = isDark ? _darkCautionBg : _lightCautionBg;
                     break;
                 case "UDP":
                 case "DELETE":
-                    fgKey = "SystemFillColorCriticalBrush"; // 红色
+                    BadgeForeground = isDark ? _darkCriticalFg : _lightCriticalFg;
+                    BadgeBackground = isDark ? _darkCriticalBg : _lightCriticalBg;
                     break;
                 case "WS":
                 case "WSS":
-                    fgKey = "SystemFillColorAttentionBrush"; // 紫色/关注色
+                    BadgeForeground = isDark ? _darkPurpleFg : _lightPurpleFg;
+                    BadgeBackground = isDark ? _darkPurpleBg : _lightPurpleBg;
                     break;
                 default:
-                    fgKey = "SystemFillColorNeutralBrush"; // 灰色
+                    BadgeForeground = isDark ? _darkNeutralFg : _lightNeutralFg;
+                    BadgeBackground = isDark ? _darkNeutralBg : _lightNeutralBg;
                     break;
             }
-
-            var resources = Application.Current?.Resources;
-            SolidColorBrush fgBrush;
-            if (resources != null && resources.TryGetValue(fgKey, out var res) && res is SolidColorBrush sb)
-                fgBrush = sb;
-            else
-                fgBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 156, 163, 175));
-
-            // 徽章背景：前景色 + 低透明度
-            BadgeBackground = new SolidColorBrush(Windows.UI.Color.FromArgb(30, fgBrush.Color.R, fgBrush.Color.G, fgBrush.Color.B));
-            BadgeForeground = fgBrush;
         }
 
-        private void UpdateStatusColors(string status)
+        private void UpdateStatusColors(string status, bool isDark)
         {
-            // BUG-11/DESIGN-8 fix: 使用 Fluent 语义颜色，适配深浅主题
-            var resources = Application.Current?.Resources;
-
-            string key;
-            if (status.Contains("进行中") || status.Contains("200") || status.Contains("201") || status.Contains("204"))
-                key = "SystemFillColorSuccessBrush";
+            if (status.Contains("进行中") || status.Contains("Active", StringComparison.OrdinalIgnoreCase) || status.Contains("200") || status.Contains("201") || status.Contains("204"))
+                StatusForeground = isDark ? _darkSuccessFg : _lightSuccessFg;
             else if (status.Contains("404") || status.Contains("Timeout"))
-                key = "SystemFillColorCautionBrush";
+                StatusForeground = isDark ? _darkCautionFg : _lightCautionFg;
             else if (status.Contains("Error") || status.Contains("Reject") || status.Contains("500") || status.Contains("Block"))
-                key = "SystemFillColorCriticalBrush";
+                StatusForeground = isDark ? _darkCriticalFg : _lightCriticalFg;
             else
-                key = "SystemFillColorNeutralBrush";
-
-            if (resources != null && resources.TryGetValue(key, out var res) && res is SolidColorBrush sb)
-                StatusForeground = sb;
-            else
-                StatusForeground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 156, 163, 175));
+                StatusForeground = isDark ? _darkNeutralFg : _lightNeutralFg;
         }
     }
 }

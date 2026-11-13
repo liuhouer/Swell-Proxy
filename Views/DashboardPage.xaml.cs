@@ -1,3 +1,4 @@
+using AnywhereWinUI.Helpers;
 using AnywhereWinUI.Services;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
@@ -82,16 +83,21 @@ namespace AnywhereWinUI.Views
             {
                 StartPulseAnimation();
                 UpdateStatusDot(running: true);
+                string connectedMsg = Loc.Format("Dashboard_InfoConnectedMsg", ViewModel.CurrentNodeName);
+                if (!string.IsNullOrEmpty(AppSession.Instance.ActiveEngineFallbackReason))
+                {
+                    connectedMsg += string.Format(L.Shoes_DashboardFallbackSuffixFmt, AppSession.Instance.ActiveEngineFallbackReason);
+                }
                 ShowStatusInfoBar(
-                    "已连接",
-                    $"成功连接到 {ViewModel.CurrentNodeName}",
+                    L.Common_Connected,
+                    connectedMsg,
                     InfoBarSeverity.Success);
             }
             else
             {
                 StopPulseAnimation();
                 UpdateStatusDot(running: false);
-                ShowStatusInfoBar("已断开", "代理引擎已停止", InfoBarSeverity.Informational);
+                ShowStatusInfoBar(L.Dashboard_InfoStoppedTitle, L.Dashboard_InfoStoppedMsg, InfoBarSeverity.Informational);
             }
         }
 

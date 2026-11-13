@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -47,14 +48,18 @@ namespace AnywhereWinUI.Views
         public int Port { get; set; } = 443;
         public string Network { get; set; } = string.Empty;
 
-        public string HostPortDisplay => $"{Host}:{Port}";
+        public bool IsCustom => CustomConfigService.IsCustomProtocol(Protocol);
+
+        public string HostPortDisplay => IsCustom
+            ? (string.IsNullOrWhiteSpace(Host) ? "sing-box JSON" : Host)
+            : $"{Host}:{Port}";
 
         public override string ToString()
         {
             return string.IsNullOrWhiteSpace(Name) ? HostPortDisplay : Name;
         }
 
-        private string _pingText = "未测速";
+        private string _pingText = L.Servers_PingUntested;
         public string PingText
         {
             get => _pingText;
@@ -157,6 +162,7 @@ namespace AnywhereWinUI.Views
                 ["SOCKS"]       = new SolidColorBrush(ColorHelper.FromArgb(255, 100, 116, 139)),
                 ["ANYTLS"]      = new SolidColorBrush(ColorHelper.FromArgb(255, 234, 179,   8)),
                 ["SNELL"]       = new SolidColorBrush(ColorHelper.FromArgb(255, 192, 132, 252)),
+                ["CUSTOM"]      = new SolidColorBrush(ColorHelper.FromArgb(255,  34, 211, 238)),
             };
         private static readonly SolidColorBrush _protocolBrushFallback =
             new SolidColorBrush(ColorHelper.FromArgb(255, 148, 168, 160));
@@ -208,6 +214,14 @@ namespace AnywhereWinUI.Views
             UpdateGroupFilterButtonToolTip();
             UpdateSortMenuCheckedState();
 
+            // Auto-select persisted active node so detail panel & AI/IP checks match on launch
+            var initialNode = ViewModel.FilteredServers.FirstOrDefault(s => s.Id == NodesManager.Instance.SelectedNodeId)
+                           ?? ViewModel.FilteredServers.FirstOrDefault();
+            if (initialNode != null)
+            {
+                ServersListView.SelectedItem = initialNode;
+            }
+
             // Keep subscriptions for page lifetime (NavigationCache reuses this instance;
             // Unloaded can fire when detaching from the visual tree and must not tear them down).
             CoreManager.Instance.RunningChanged += CoreManager_RunningChanged;
@@ -225,16 +239,16 @@ namespace AnywhereWinUI.Views
             var mode = AppSession.Instance.ProxyModeIndex;
             if (mode == 0) {
                 ProxyModeIcon.Glyph = "\uEC27";
-                ToolTipService.SetToolTip(ProxyModeButton, "系统代理");
+                ToolTipService.SetToolTip(ProxyModeButton, L.ProxyMode_System);
             } else if (mode == 1) {
                 ProxyModeIcon.Glyph = "\uE839";
-                ToolTipService.SetToolTip(ProxyModeButton, "TUN模式");
+                ToolTipService.SetToolTip(ProxyModeButton, L.ProxyMode_Tun);
             } else if (mode == 3) {
                 ProxyModeIcon.Glyph = "\uE83D";
-                ToolTipService.SetToolTip(ProxyModeButton, "TUN + 系统代理");
+                ToolTipService.SetToolTip(ProxyModeButton, L.ProxyMode_TunSystem);
             } else {
                 ProxyModeIcon.Glyph = "\uF384";
-                ToolTipService.SetToolTip(ProxyModeButton, "仅手动代理");
+                ToolTipService.SetToolTip(ProxyModeButton, L.ProxyMode_Manual);
             }
         }
 
@@ -242,9 +256,20 @@ namespace AnywhereWinUI.Views
         {
             var mode = AppSession.Instance.RoutingMode;
             bool isTun = AppSession.Instance.EnableTunMode;
-            
-            string modeName = mode == "direct" ? "直接连接" : mode == "global" ? "全局路由" : "智能分流";
-            ToolTipService.SetToolTip(RoutingModeButton, isTun ? $"TUN ({modeName})" : modeName);
+
+            var currentNode = ServersListView?.SelectedItem is ServerEntryItem selItem
+                ? NodesManager.Instance.Nodes.Find(n => n.Id == selItem.Id)
+                : NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+
+            if (CustomConfigService.IsCustomNode(currentNode))
+            {
+                ToolTipService.SetToolTip(RoutingModeButton, L.CustomCfg_RouteSelfManaged);
+            }
+            else
+            {
+                string modeName = mode == "direct" ? L.RouteMode_Direct : mode == "global" ? L.RouteMode_Global : L.RouteMode_Smart;
+                ToolTipService.SetToolTip(RoutingModeButton, isTun ? $"TUN ({modeName})" : modeName);
+            }
 
             switch (mode)
             {
@@ -318,7 +343,7 @@ namespace AnywhereWinUI.Views
                     ReopenTopSheetButton.Visibility = Visibility.Visible;
                 }
 
-                string selectedName = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId)?.Name ?? "未知节点";
+                string selectedName = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId)?.Name ?? L.Common_UnknownNode;
                 ActiveNodeText.Text = selectedName;
 
                 if (Application.Current.Resources.TryGetValue("TextFillColorPrimaryBrush", out var txtPri) && txtPri is Microsoft.UI.Xaml.Media.Brush priBrush)
@@ -346,7 +371,7 @@ namespace AnywhereWinUI.Views
                     ActiveNodeText.Foreground = fallbackBrush;
                 }
 
-                ActiveNodeText.Text = "未连接";
+                ActiveNodeText.Text = L.Common_Disconnected;
                 
                 _aiCheckCts?.Cancel();
                 UpdateAiAndIpDisplay();
@@ -375,7 +400,12 @@ namespace AnywhereWinUI.Views
                         NodesManager.Instance.Save();
                     }
 
-                    if (AppSession.Instance.EnableTunMode && !Helpers.AdminHelper.IsAdministrator())
+                    var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                    bool isCustomNode = CustomConfigService.IsCustomNode(node);
+                    bool needsGlobalTunAdmin = AppSession.Instance.EnableTunMode && !isCustomNode && !Helpers.AdminHelper.IsAdministrator();
+                    bool needsCustomTunAdmin = CustomConfigService.RequiresTunAdmin(node);
+
+                    if (needsGlobalTunAdmin || needsCustomTunAdmin)
                     {
                         StartStopButton.IsChecked = false;
                         var tcs = new System.Threading.Tasks.TaskCompletionSource<bool>();
@@ -387,10 +417,10 @@ namespace AnywhereWinUI.Views
                             {
                                 var dialog = new ContentDialog
                                 {
-                                    Title = "需要管理员权限",
-                                    Content = "开启 TUN 模式需要管理员权限以创建虚拟网卡和接管系统路由。\n即将请求 UAC 提权并以管理员身份重启客户端。",
-                                    PrimaryButtonText = "确认提权",
-                                    CloseButtonText = "取消",
+                                    Title = L.Tun_AdminRequiredTitle,
+                                    Content = L.Tun_AdminRequiredMsg,
+                                    PrimaryButtonText = L.Tun_AdminConfirmBtn,
+                                    CloseButtonText = L.Dialog_Cancel,
                                     XamlRoot = this.XamlRoot
                                 };
 
@@ -401,7 +431,9 @@ namespace AnywhereWinUI.Views
                                     return;
                                 }
 
-                                string arg = AppSession.Instance.ProxyModeIndex == 3 ? "--tun-system-start" : "--tun-start";
+                                string arg = needsCustomTunAdmin
+                                    ? "--auto-start-proxy"
+                                    : (AppSession.Instance.ProxyModeIndex == 3 ? "--tun-system-start" : "--tun-start");
                                 bool restarted = Helpers.AdminHelper.RestartAsAdmin(arg);
                                 tcs.SetResult(restarted);
                             }
@@ -416,7 +448,6 @@ namespace AnywhereWinUI.Views
                         return;
                     }
 
-                    var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
                     string realConfig = await ConfigBuilder.BuildAsync(node);
 
                     bool success = await CoreManager.Instance.StartAsync(realConfig);
@@ -425,9 +456,9 @@ namespace AnywhereWinUI.Views
                         StartStopButton.IsChecked = false;
                         var dialog = new ContentDialog
                         {
-                            Title = "启动失败",
-                            Content = "核心启动失败，请检查配置或在日志页面查看详细信息。\n错误信息: " + CoreManager.Instance.LastError,
-                            CloseButtonText = "确定",
+                            Title = L.Core_StartFailedTitle,
+                            Content = Loc.Format("Core_StartFailedWithError", CoreManager.Instance.LastError),
+                            CloseButtonText = L.Dialog_OK,
                             XamlRoot = this.XamlRoot
                         };
                         _ = dialog.WithAppTheme().ShowAsync();
@@ -453,9 +484,9 @@ namespace AnywhereWinUI.Views
                 StartStopButton.IsChecked = false;
                 var dialog = new ContentDialog
                 {
-                    Title = "配置生成失败",
-                    Content = "生成节点配置时发生异常，可能配置缺失或不兼容。\n" + ex.Message,
-                    CloseButtonText = "确定",
+                    Title = L.Core_ConfigBuildFailedTitle,
+                    Content = Loc.Format("Core_ConfigBuildFailedMsg", ex.Message),
+                    CloseButtonText = L.Dialog_OK,
                     XamlRoot = this.XamlRoot
                 };
                 _ = dialog.WithAppTheme().ShowAsync();
@@ -480,6 +511,7 @@ namespace AnywhereWinUI.Views
                     if (node != null)
                     {
                         string realConfig = await ConfigBuilder.BuildAsync(node);
+                        await CoreManager.Instance.StopAsync();
                         await CoreManager.Instance.StartAsync(realConfig);
                     }
                 }
@@ -688,8 +720,8 @@ namespace AnywhereWinUI.Views
         {
             var selected = ViewModel.GroupFilters.FirstOrDefault(g =>
                 string.Equals(g.Id, ViewModel.SelectedGroupFilterId, StringComparison.Ordinal));
-            var name = selected?.Name ?? "全部服务器";
-            ToolTipService.SetToolTip(GroupFilterToggleButton, $"筛选分组：{name}");
+            var name = selected?.Name ?? L.Servers_FilterAll;
+            ToolTipService.SetToolTip(GroupFilterToggleButton, Loc.Format("Servers_FilterTooltipFmt", name));
         }
 
         private void UpdateSortMenuCheckedState()
@@ -701,12 +733,12 @@ namespace AnywhereWinUI.Views
 
             var sortName = ViewModel.SortMode switch
             {
-                ServerSortMode.Active => "当前连接",
-                ServerSortMode.Protocol => "协议",
-                ServerSortMode.Latency => "延迟",
-                _ => "默认"
+                ServerSortMode.Active => L.Servers_SortActive,
+                ServerSortMode.Protocol => L.Servers_SortProtocol,
+                ServerSortMode.Latency => L.Servers_SortLatency,
+                _ => L.Servers_SortDefault
             };
-            ToolTipService.SetToolTip(SortButton, $"排序：{sortName}");
+            ToolTipService.SetToolTip(SortButton, Loc.Format("Servers_SortTooltipFmt", sortName));
         }
 
         private void NodeItem_PointerEntered(object sender, PointerRoutedEventArgs e)
@@ -794,6 +826,12 @@ namespace AnywhereWinUI.Views
                 var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
                 if (node == null) { _isLatencyProbing = false; return; }
 
+                if (CustomConfigService.IsCustomNode(node))
+                {
+                    DispatcherQueue.TryEnqueue(() => TopSheetLatencyText.Text = L.CustomCfg_ListBadge);
+                    return;
+                }
+
                 // Host field format is "host:port"
                 string host = node.Host;
                 int port = 443;
@@ -822,7 +860,7 @@ namespace AnywhereWinUI.Views
                     }
                     else
                     {
-                        TopSheetLatencyText.Text = "超时";
+                        TopSheetLatencyText.Text = L.Servers_PingTimeout;
                         TopSheetLatencyText.Foreground = new SolidColorBrush(Colors.Gray);
                     }
                 });
@@ -880,10 +918,15 @@ namespace AnywhereWinUI.Views
 
             // Resolve share URL from currently selected node
             var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+            if (CustomConfigService.IsCustomNode(node) && node != null)
+            {
+                await CopyCustomConfigJsonWithDialogAsync(node);
+                return;
+            }
             _currentShareUrl = node != null ? NodesManager.ToShareUrl(node) : string.Empty;
 
             // Reset copy button state
-            CopyLinkButtonText.Text = "复制分享链接";
+            CopyLinkButtonText.Text = L.Servers_CopyShareLink;
             var grad = new LinearGradientBrush
             {
                 StartPoint = new Windows.Foundation.Point(0, 0.5),
@@ -1054,7 +1097,7 @@ namespace AnywhereWinUI.Views
             catch { }
 
             // Visual feedback: green + "已复制！"
-            CopyLinkButtonText.Text   = "已复制！";
+            CopyLinkButtonText.Text   = L.Servers_Copied;
             CopyLinkButton.Background = new SolidColorBrush(Color.FromArgb(255, 16, 185, 129));
 
             // Auto-revert after 1.5 s
@@ -1065,7 +1108,7 @@ namespace AnywhereWinUI.Views
                 _copyResetTimer?.Stop();
                 _copyResetTimer = null;
 
-                CopyLinkButtonText.Text = "复制分享链接";
+                CopyLinkButtonText.Text = L.Servers_CopyShareLink;
                 var grad = new LinearGradientBrush
                 {
                     StartPoint = new Windows.Foundation.Point(0, 0.5),
@@ -1110,26 +1153,26 @@ namespace AnywhereWinUI.Views
 
             var editItem = new MenuFlyoutItem
             {
-                Text = "编辑",
+                Text = L.Servers_MenuEdit,
                 Icon = new FontIcon { Glyph = "\uE70F" }
             };
             editItem.Click += EditManualServerDetail_Click;
 
             var deleteItem = new MenuFlyoutItem
             {
-                Text = "删除",
+                Text = L.Servers_MenuDelete,
                 Icon = new FontIcon { Glyph = "\uE74D" }
             };
             deleteItem.Click += DeleteServerDetail_Click;
 
             var shareItem = new MenuFlyoutItem
             {
-                Text = "分享",
+                Text = L.Servers_MenuShare,
                 Icon = new FontIcon { Glyph = "\uE72D" }
             };
             shareItem.Click += ShareServer_Click;
 
-            var favoriteText = server.IsFavorite ? "取消收藏" : "加入收藏";
+            var favoriteText = server.IsFavorite ? L.Servers_MenuRemoveFav : L.Servers_MenuAddFav;
             var favoriteIcon = server.IsFavorite ? "\uE735" : "\uE734";
             var favoriteItem = new MenuFlyoutItem
             {
@@ -1249,7 +1292,7 @@ namespace AnywhereWinUI.Views
 
             UpdateFormFieldsVisibility();
 
-            EditFormTitle.Text = "手动添加服务器";
+            EditFormTitle.Text = L.Servers_AddManualTitle;
             ShowPanel("edit");
         }
 
@@ -1272,7 +1315,7 @@ namespace AnywhereWinUI.Views
                 // Create input dialog elements
                 var textBox = new TextBox
                 {
-                    PlaceholderText = "在此粘贴您的订阅链接 (http/https) 或节点分享链接 (vmess://, vless://, ss:// 等)\n支持多行批量输入",
+                    PlaceholderText = L.Servers_ImportPlaceholder,
                     AcceptsReturn = true,
                     Height = 160,
                     Text = initialText,
@@ -1292,7 +1335,7 @@ namespace AnywhereWinUI.Views
                         {
                             new TextBlock
                             {
-                                Text = "将链接粘贴在下方，每行输入一个：",
+                                Text = L.Servers_ImportDialogHint,
                                 FontSize = 12,
                                 Opacity = 0.8
                             },
@@ -1304,9 +1347,9 @@ namespace AnywhereWinUI.Views
 
                 var dialog = new ContentDialog
                 {
-                    Title = "导入订阅或节点链接",
-                    PrimaryButtonText = "确定",
-                    CloseButtonText = "取消",
+                    Title = L.Servers_ImportDialogTitle,
+                    PrimaryButtonText = L.Dialog_OK,
+                    CloseButtonText = L.Dialog_Cancel,
                     DefaultButton = ContentDialogButton.Primary,
                     Content = scrollViewer,
                     XamlRoot = this.XamlRoot
@@ -1326,17 +1369,17 @@ namespace AnywhereWinUI.Views
                     // Show success feedback
                     string msg = string.Empty;
                     if (addedSubsCount > 0 && addedNodesCount > 0)
-                        msg = $"成功导入并同步了 {addedSubsCount} 个订阅，且添加了 {addedNodesCount} 个单节点。";
+                        msg = Loc.Format("Servers_ImportBothFmt", addedSubsCount, addedNodesCount);
                     else if (addedSubsCount > 0)
-                        msg = $"成功导入并同步了 {addedSubsCount} 个订阅。";
+                        msg = Loc.Format("Servers_ImportSubsFmt", addedSubsCount);
                     else
-                        msg = $"成功添加了 {addedNodesCount} 个单节点。";
+                        msg = Loc.Format("Servers_ImportNodesFmt", addedNodesCount);
 
                     var successDialog = new ContentDialog
                     {
-                        Title = "导入成功",
+                        Title = L.Servers_ImportSuccessTitle,
                         Content = msg,
-                        CloseButtonText = "确定",
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await successDialog.WithAppTheme().ShowAsync();
@@ -1345,9 +1388,9 @@ namespace AnywhereWinUI.Views
                 {
                     var failDialog = new ContentDialog
                     {
-                        Title = "导入失败",
-                        Content = "未检测到有效的订阅链接或节点分享链接，请检查输入格式是否正确。",
-                        CloseButtonText = "确定",
+                        Title = L.Servers_ImportFailTitle,
+                        Content = L.Servers_ImportFailMsg,
+                        CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
                     await failDialog.WithAppTheme().ShowAsync();
@@ -1357,9 +1400,9 @@ namespace AnywhereWinUI.Views
             {
                 var errDialog = new ContentDialog
                 {
-                    Title = "导入时发生错误",
+                    Title = L.Servers_ImportErrorTitle,
                     Content = ex.Message,
-                    CloseButtonText = "确定",
+                    CloseButtonText = L.Dialog_OK,
                     XamlRoot = this.XamlRoot
                 };
                 try { await errDialog.WithAppTheme().ShowAsync(); } catch { }
@@ -1384,10 +1427,10 @@ namespace AnywhereWinUI.Views
                             await Task.Delay(100);
                             var dialog = new ContentDialog
                             {
-                                Title = "需要管理员权限",
-                                Content = "开启 TUN 模式需要管理员权限以创建虚拟网卡和接管系统路由。\n即将请求 UAC 提权并以管理员身份重启客户端。",
-                                PrimaryButtonText = "确认提权",
-                                CloseButtonText = "取消",
+                                Title = L.Tun_AdminRequiredTitle,
+                                Content = L.Tun_AdminRequiredMsg,
+                                PrimaryButtonText = L.Tun_AdminConfirmBtn,
+                                CloseButtonText = L.Dialog_Cancel,
                                 XamlRoot = this.XamlRoot
                             };
                             var result = await dialog.WithAppTheme().ShowAsync();
@@ -1426,6 +1469,13 @@ namespace AnywhereWinUI.Views
                     return;
                 }
 
+                bool wasRunning = CoreManager.Instance.IsRunning;
+                if (wasRunning)
+                {
+                    CoreManager.Instance.AppendLog("[系统] 检测到代理模式更新，正在自动重启代理引擎以重新加载配置...");
+                    await CoreManager.Instance.StopAsync();
+                }
+
                 AppSession.Instance.ProxyModeIndex = index;
                 Helpers.LocalSettingsHelper.SetValue("proxyModeIndex", index);
                 Helpers.LocalSettingsHelper.SetValue("enableTunMode", index == 1 || index == 3);
@@ -1433,9 +1483,8 @@ namespace AnywhereWinUI.Views
                 UpdateProxyModeUI();
                 UpdateRoutingModeUI();
 
-                if (CoreManager.Instance.IsRunning)
+                if (wasRunning)
                 {
-                    CoreManager.Instance.AppendLog("[系统] 检测到代理模式更新，正在自动重启代理引擎以重新加载配置...");
                     var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
                     if (node != null)
                     {
@@ -1512,17 +1561,43 @@ namespace AnywhereWinUI.Views
 
                     // Populate Detailed View
                     DetailTitle.Text = selected.Name;
-                    DetailSubtitle.Text = selected.Protocol;
-                    DetailHostText.Text = selected.Host;
-                    DetailPortText.Text = selected.Port.ToString();
-                    DetailNetworkText.Text = string.IsNullOrEmpty(selected.Network) ? "TCP" : selected.Network.ToUpper();
-
                     DetailFavoriteButton.IsChecked = selected.IsFavorite;
                     DetailFavoriteIcon.Glyph = selected.IsFavorite ? "\uE735" : "\uE734"; // Solid / Outline star
 
-                    // Reset statuses
-                    DetailLatencyText.Text = "未测试";
-                    
+                    if (selected.IsCustom)
+                    {
+                        var customNode = NodesManager.Instance.Nodes.Find(n => n.Id == selected.Id);
+                        DetailSubtitle.Text = L.CustomCfg_DetailSubtitle;
+                        if (DetailEditCustomJsonButton != null) DetailEditCustomJsonButton.Visibility = Visibility.Visible;
+                        if (TestSingleLatencyButton != null) TestSingleLatencyButton.Visibility = Visibility.Collapsed;
+
+                        if (DetailAddrLabel != null) DetailAddrLabel.Text = L.CustomCfg_DetailFileLabel;
+                        if (DetailPortLabel != null) DetailPortLabel.Text = L.CustomCfg_DetailSummaryLabel;
+                        if (DetailTransportLabel != null) DetailTransportLabel.Text = L.CustomCfg_DetailBridgeLabel;
+                        if (DetailLatencyLabel != null) DetailLatencyLabel.Text = L.CustomCfg_DetailModeLabel;
+
+                        DetailHostText.Text = customNode != null ? CustomConfigService.EnsureFileName(customNode) : "config.json";
+                        DetailPortText.Text = selected.HostPortDisplay;
+                        DetailNetworkText.Text = (customNode?.CustomBridgeGui ?? true) ? L.CustomCfg_BridgeEnabled : L.CustomCfg_BridgeRawOnly;
+                        DetailLatencyText.Text = L.CustomCfg_RouteSelfManaged;
+                    }
+                    else
+                    {
+                        DetailSubtitle.Text = selected.Protocol;
+                        if (DetailEditCustomJsonButton != null) DetailEditCustomJsonButton.Visibility = Visibility.Collapsed;
+                        if (TestSingleLatencyButton != null) TestSingleLatencyButton.Visibility = Visibility.Visible;
+
+                        if (DetailAddrLabel != null) DetailAddrLabel.Text = L.Servers_DetailAddrLabelText;
+                        if (DetailPortLabel != null) DetailPortLabel.Text = L.Servers_DetailPortLabelText;
+                        if (DetailTransportLabel != null) DetailTransportLabel.Text = L.Servers_DetailTransportLabelText;
+                        if (DetailLatencyLabel != null) DetailLatencyLabel.Text = L.Servers_DetailLatencyLabelText;
+
+                        DetailHostText.Text = selected.Host;
+                        DetailPortText.Text = selected.Port.ToString();
+                        DetailNetworkText.Text = string.IsNullOrEmpty(selected.Network) ? "TCP" : selected.Network.ToUpper();
+                        DetailLatencyText.Text = L.Servers_PingUntested;
+                    }
+
                     try
                     {
                         DetailLatencyText.Foreground = (Brush)Application.Current.Resources["AccentTextFillColorPrimaryBrush"];
@@ -1536,9 +1611,13 @@ namespace AnywhereWinUI.Views
                     ResetIpInfoText();
 
                     ShowPanel("detail");
+                    UpdateRoutingModeUI();
 
-                    // Start Latency checks in background
-                    _ = ViewModel.TestSingleLatencyCommand.ExecuteAsync(selected);
+                    if (!selected.IsCustom)
+                    {
+                        // Start Latency checks in background
+                        _ = ViewModel.TestSingleLatencyCommand.ExecuteAsync(selected);
+                    }
                     
                     // Show cached AI/IP info if applicable
                     UpdateAiAndIpDisplay();
@@ -1576,11 +1655,30 @@ namespace AnywhereWinUI.Views
             ServerDetailsPanel.Visibility = (name == "detail") ? Visibility.Visible : Visibility.Collapsed;
             EditFormPanel.Visibility = (name == "edit") ? Visibility.Visible : Visibility.Collapsed;
             SubscriptionPanel.Visibility = (name == "subscription") ? Visibility.Visible : Visibility.Collapsed;
+            if (CustomConfigPanel != null)
+            {
+                CustomConfigPanel.Visibility = (name == "custom_edit") ? Visibility.Visible : Visibility.Collapsed;
+            }
+
+            // Release raw JSON buffer from XAML TextBox as soon as leaving custom editor to minimize RAM
+            if (name != "custom_edit")
+            {
+                if (CustomJsonEditorBox != null && CustomJsonEditorBox.Text.Length > 0)
+                {
+                    CustomJsonEditorBox.Text = string.Empty;
+                }
+                if (CustomConfigInfoBar != null)
+                {
+                    CustomConfigInfoBar.IsOpen = false;
+                }
+            }
 
             // Hide bottom connection/control bar when adding/editing nodes or managing subscriptions
             if (BottomControlBar != null)
             {
-                BottomControlBar.Visibility = (name == "edit" || name == "subscription") ? Visibility.Collapsed : Visibility.Visible;
+                BottomControlBar.Visibility = (name == "edit" || name == "subscription" || name == "custom_edit")
+                    ? Visibility.Collapsed
+                    : Visibility.Visible;
             }
         }
 
@@ -1605,6 +1703,7 @@ namespace AnywhereWinUI.Views
         private AiUnlockStatus? _openAiStatus;
         private AiUnlockStatus? _claudeStatus;
         private AiUnlockStatus? _geminiStatus;
+        private bool _isIpCheckLoading;
         private string _ipOrgCache = "-";
         private string _ipAsnCache = "-";
         private string _ipLocationCache = "-";
@@ -1614,16 +1713,20 @@ namespace AnywhereWinUI.Views
             return AllServers.FirstOrDefault(s => s.Id == NodesManager.Instance.SelectedNodeId);
         }
 
+        private Microsoft.UI.Xaml.Media.Brush ResolveStateBrush(string resourceKey, Windows.UI.Color fallback)
+        {
+            if (this.Resources.TryGetValue(resourceKey, out var pageRes) && pageRes is Microsoft.UI.Xaml.Media.Brush pageBrush)
+                return pageBrush;
+            if (Application.Current.Resources.TryGetValue(resourceKey, out var appRes) && appRes is Microsoft.UI.Xaml.Media.Brush appBrush)
+                return appBrush;
+            return new Microsoft.UI.Xaml.Media.SolidColorBrush(fallback);
+        }
+
         private void ResetAiLights()
         {
             try
             {
-                Microsoft.UI.Xaml.Media.Brush neutral = null;
-                if (Application.Current.Resources.TryGetValue("StateNeutralBrush", out var res) && res is Microsoft.UI.Xaml.Media.Brush b)
-                    neutral = b;
-                else
-                    neutral = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Gray);
-
+                var neutral = ResolveStateBrush("StateNeutralBrush", Microsoft.UI.Colors.Gray);
                 if (OpenAiLight != null) OpenAiLight.Fill = neutral;
                 if (ClaudeLight != null) ClaudeLight.Fill = neutral;
                 if (GeminiLight != null) GeminiLight.Fill = neutral;
@@ -1662,32 +1765,37 @@ namespace AnywhereWinUI.Views
                     return;
                 }
 
-                Microsoft.UI.Xaml.Media.Brush successBrush = null;
-                if (Application.Current.Resources.TryGetValue("StateSuccessBrush", out var sucRes) && sucRes is Microsoft.UI.Xaml.Media.Brush sucB)
-                    successBrush = sucB;
-                else
-                    successBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Green);
+                var neutralBrush = ResolveStateBrush("StateNeutralBrush", Microsoft.UI.Colors.Gray);
+                var successBrush = ResolveStateBrush("StateSuccessBrush", Microsoft.UI.Colors.Green);
+                var errorBrush   = ResolveStateBrush("StateErrorBrush", Microsoft.UI.Colors.Red);
 
-                Microsoft.UI.Xaml.Media.Brush errorBrush = null;
-                if (Application.Current.Resources.TryGetValue("StateErrorBrush", out var errRes) && errRes is Microsoft.UI.Xaml.Media.Brush errB)
-                    errorBrush = errB;
-                else
-                    errorBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Red);
+                Microsoft.UI.Xaml.Media.Brush MapAiBrush(AiUnlockStatus? status) => status switch
+                {
+                    null => neutralBrush,
+                    AiUnlockStatus.Unlocked => successBrush,
+                    _ => errorBrush
+                };
 
-                if (OpenAiLight != null) OpenAiLight.Fill = _openAiStatus == AiUnlockStatus.Unlocked ? successBrush : errorBrush;
-                if (ClaudeLight != null) ClaudeLight.Fill = _claudeStatus == AiUnlockStatus.Unlocked ? successBrush : errorBrush;
-                if (GeminiLight != null) GeminiLight.Fill = _geminiStatus == AiUnlockStatus.Unlocked ? successBrush : errorBrush;
+                if (OpenAiLight != null) OpenAiLight.Fill = MapAiBrush(_openAiStatus);
+                if (ClaudeLight != null) ClaudeLight.Fill = MapAiBrush(_claudeStatus);
+                if (GeminiLight != null) GeminiLight.Fill = MapAiBrush(_geminiStatus);
 
                 UpdateIpAddressDisplay();
                 if (IpOrgText != null) IpOrgText.Text = _ipOrgCache;
                 if (IpAsnText != null) IpAsnText.Text = _ipAsnCache;
                 if (IpLocationText != null) IpLocationText.Text = _ipLocationCache;
-                if (IpLoadingRing != null) IpLoadingRing.IsActive = false;
+                if (IpLoadingRing != null) IpLoadingRing.IsActive = _isIpCheckLoading;
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"UpdateAiAndIpDisplay failed: {ex}");
             }
+        }
+
+        private void RefreshAiIpChecks_Click(object sender, RoutedEventArgs e)
+        {
+            if (!CoreManager.Instance.IsRunning) return;
+            _ = TriggerAiAndIpChecksAsync();
         }
 
         private static bool IsDatacenter(string org)
@@ -1719,22 +1827,19 @@ namespace AnywhereWinUI.Views
             _openAiStatus = null;
             _claudeStatus = null;
             _geminiStatus = null;
+            _isIpCheckLoading = true;
             _activeIpAddress = "-";
             _ipOrgCache = "-";
             _ipAsnCache = "-";
             _ipLocationCache = "-";
 
-            var activeItem = GetActiveServerItem();
-            if (ServersListView.SelectedItem as ServerEntryItem == activeItem && IpLoadingRing != null)
-            {
-                IpLoadingRing.IsActive = true;
-            }
+            UpdateAiAndIpDisplay();
 
             try
             {
                 var ipInfoService = new IpInfoService();
                 var aiService = new AiUnlockCheckService();
-                int proxyPort = AppSession.Instance.MixedPort;
+                int? proxyPort = AppSession.Instance.EffectiveHttpProxyPort;
 
                 var openAiTask = aiService.CheckOpenAiAsync(proxyPort, token);
                 var claudeTask = aiService.CheckClaudeAsync(proxyPort, token);
@@ -1753,26 +1858,31 @@ namespace AnywhereWinUI.Views
                 {
                     var ipInfo = await ipInfoTask;
                     if (token.IsCancellationRequested) return;
-                    
+
+                    _isIpCheckLoading = false;
                     if (ipInfo != null)
                     {
                         _activeIpAddress = ipInfo.ip ?? "-";
                         var org = ipInfo.asOrganization ?? "-";
                         if (IsDatacenter(org))
                         {
-                            _ipOrgCache = $"{org} [机房]";
+                            _ipOrgCache = $"{org} [{L.Servers_IpDatacenterTag}]";
                         }
                         else
                         {
                             _ipOrgCache = org;
                         }
                         _ipAsnCache = ipInfo.asn?.ToString() ?? "-";
-                        _ipLocationCache = $"{ipInfo.city}, {ipInfo.region}, {ipInfo.country}";
+
+                        var locParts = new[] { ipInfo.city, ipInfo.region, ipInfo.country }
+                            .Where(p => !string.IsNullOrWhiteSpace(p))
+                            .ToArray();
+                        _ipLocationCache = locParts.Length > 0 ? string.Join(", ", locParts) : "-";
                     }
                     else
                     {
                         _activeIpAddress = "-";
-                        _ipOrgCache = "获取失败";
+                        _ipOrgCache = L.Servers_IpFetchFailed;
                         _ipAsnCache = "-";
                         _ipLocationCache = "-";
                     }
@@ -1792,22 +1902,32 @@ namespace AnywhereWinUI.Views
             }
             finally
             {
-                DispatcherQueue.TryEnqueue(() =>
+                if (!token.IsCancellationRequested)
                 {
-                    try
+                    _isIpCheckLoading = false;
+                    DispatcherQueue.TryEnqueue(() =>
                     {
-                        UpdateAiAndIpDisplay();
-                    }
-                    catch (Exception ex)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"Error updating UI in TriggerAiAndIpChecksAsync finally: {ex}");
-                    }
-                });
+                        try
+                        {
+                            UpdateAiAndIpDisplay();
+                        }
+                        catch (Exception ex)
+                        {
+                            System.Diagnostics.Debug.WriteLine($"Error updating UI in TriggerAiAndIpChecksAsync finally: {ex}");
+                        }
+                    });
+                }
             }
         }
 
         private void UpdateIpAddressDisplay()
         {
+            IpMaskIcon.Glyph = _isIpMasked ? "\uED1A" : "\uE890";
+            if (ToggleIpMaskButton != null)
+            {
+                ToolTipService.SetToolTip(ToggleIpMaskButton, _isIpMasked ? L.Servers_ShowFullIp : L.Servers_HideExitIp);
+            }
+
             if (_activeIpAddress == "-" || string.IsNullOrEmpty(_activeIpAddress))
             {
                 IpAddressText.Text = "-";
@@ -1817,7 +1937,6 @@ namespace AnywhereWinUI.Views
             if (!_isIpMasked)
             {
                 IpAddressText.Text = _activeIpAddress;
-                IpMaskIcon.Glyph = "\uED1A"; // Eye open
             }
             else
             {
@@ -1826,11 +1945,17 @@ namespace AnywhereWinUI.Views
                 {
                     IpAddressText.Text = $"{parts[0]}.{parts[1]}.*.*";
                 }
+                else if (_activeIpAddress.Contains(':'))
+                {
+                    var v6Parts = _activeIpAddress.Split(':', StringSplitOptions.RemoveEmptyEntries);
+                    IpAddressText.Text = v6Parts.Length >= 2
+                        ? $"{v6Parts[0]}:{v6Parts[1]}:*:*"
+                        : "*:*";
+                }
                 else
                 {
                     IpAddressText.Text = _activeIpAddress;
                 }
-                IpMaskIcon.Glyph = "\uE890"; // Eye closed
             }
         }
 
@@ -1844,14 +1969,10 @@ namespace AnywhereWinUI.Views
         {
             if (_activeIpAddress == "-" || string.IsNullOrEmpty(_activeIpAddress)) return;
 
-            var sb = new StringBuilder();
-            sb.AppendLine($"出口 IP: {_activeIpAddress}");
-            sb.AppendLine($"ISP 运营商: {IpOrgText.Text}");
-            sb.AppendLine($"ASN 编号: {IpAsnText.Text}");
-            sb.AppendLine($"地理位置: {IpLocationText.Text}");
+            var summary = Loc.Format("Servers_CopyIpSummaryFmt", _activeIpAddress, IpOrgText.Text, IpAsnText.Text, IpLocationText.Text);
 
             var package = new DataPackage();
-            package.SetText(sb.ToString());
+            package.SetText(summary);
             Clipboard.SetContent(package);
         }
 
@@ -1864,6 +1985,12 @@ namespace AnywhereWinUI.Views
                 var node = NodesManager.Instance.Nodes.Find(n => n.Id == selected.Id);
                 if (node != null)
                 {
+                    if (CustomConfigService.IsCustomNode(node))
+                    {
+                        await CopyCustomConfigJsonWithDialogAsync(node);
+                        return;
+                    }
+
                     string link = NodesManager.ToShareUrl(node);
                     if (!string.IsNullOrEmpty(link))
                     {
@@ -1882,11 +2009,10 @@ namespace AnywhereWinUI.Views
                             XamlRoot = this.XamlRoot
                         };
 
-                        // ── X close button ──
+                        // ── X close button (use FontIcon so Win10/11 automatically pick SymbolThemeFontFamily) ──
                         var closeBtn = new Button
                         {
-                            Content = "\uE711",
-                            FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Segoe Fluent Icons"),
+                            Content = new FontIcon { Glyph = "\uE711", FontSize = 12 },
                             Width = 32,
                             Height = 32,
                             Padding = new Thickness(0),
@@ -1902,7 +2028,7 @@ namespace AnywhereWinUI.Views
                         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                         var titleText = new TextBlock
                         {
-                            Text = "分享节点",
+                            Text = L.Servers_ShareDialogTitle,
                             FontSize = 20,
                             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                             VerticalAlignment = VerticalAlignment.Center,
@@ -1921,19 +2047,18 @@ namespace AnywhereWinUI.Views
                             AcceptsReturn = false,
                         };
                         // ── Name row (server name + copy icon button) ──
+                        var copyIcon = new FontIcon { Glyph = "\uE8C8", FontSize = 14 };
                         var nameCopyBtn = new Button
                         {
-                            Content = "\uE8C8",
-                            FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Segoe Fluent Icons"),
+                            Content = copyIcon,
                             Width = 28,
                             Height = 28,
                             Padding = new Thickness(0),
-                            FontSize = 14,
                             VerticalAlignment = VerticalAlignment.Center,
                         };
                         if (Application.Current.Resources.TryGetValue("SubtleButtonStyle", out var subtleStyle2))
                             nameCopyBtn.Style = (Style)subtleStyle2;
-                        ToolTipService.SetToolTip(nameCopyBtn, "复制链接");
+                        ToolTipService.SetToolTip(nameCopyBtn, L.Servers_CopyLinkTooltip);
 
                         nameCopyBtn.Click += async (_, _) =>
                         {
@@ -1942,9 +2067,9 @@ namespace AnywhereWinUI.Views
                                 var pkg = new DataPackage();
                                 pkg.SetText(link);
                                 Clipboard.SetContent(pkg);
-                                nameCopyBtn.Content = "\uE73E"; // Checkmark icon
+                                copyIcon.Glyph = "\uE73E"; // Checkmark icon
                                 await Task.Delay(1500);
-                                nameCopyBtn.Content = "\uE8C8"; // Back to copy icon
+                                copyIcon.Glyph = "\uE8C8"; // Back to copy icon
                             }
                             catch { }
                         };
@@ -1983,9 +2108,9 @@ namespace AnywhereWinUI.Views
                     {
                         var failDialog = new ContentDialog
                         {
-                            Title = "分享失败",
-                            Content = "该节点的协议配置暂时不支持生成分享链接。",
-                            CloseButtonText = "确定",
+                            Title = L.Servers_ShareFailTitle,
+                            Content = L.Servers_ShareFailMsg,
+                            CloseButtonText = L.Dialog_OK,
                             XamlRoot = this.XamlRoot
                         };
                         try { await failDialog.WithAppTheme().ShowAsync(); } catch { }
@@ -2008,6 +2133,12 @@ namespace AnywhereWinUI.Views
             {
                 var node = NodesManager.Instance.Nodes.Find(n => n.Id == selected.Id);
                 if (node == null) return;
+
+                if (CustomConfigService.IsCustomNode(node))
+                {
+                    _ = OpenCustomConfigEditorAsync(node);
+                    return;
+                }
 
                 _editingNodeId = selected.Id;
                 ServerNameInput.Text = node.Name;
@@ -2222,7 +2353,7 @@ namespace AnywhereWinUI.Views
 
                 UpdateFormFieldsVisibility();
 
-                EditFormTitle.Text = "编辑节点参数";
+                EditFormTitle.Text = L.Servers_EditNodeTitle;
                 ShowPanel("edit");
             }
         }
@@ -2233,10 +2364,10 @@ namespace AnywhereWinUI.Views
             {
                 var dialog = new ContentDialog
                 {
-                    Title = "删除确认",
-                    Content = $"确定要删除节点“{selected.Name}”吗？",
-                    PrimaryButtonText = "确定",
-                    CloseButtonText = "取消",
+                    Title = L.Servers_DeleteConfirmTitle,
+                    Content = Loc.Format("Servers_DeleteConfirmFmt", selected.Name),
+                    PrimaryButtonText = L.Dialog_OK,
+                    CloseButtonText = L.Dialog_Cancel,
                     DefaultButton = ContentDialogButton.Close,
                     XamlRoot = this.XamlRoot
                 };
@@ -2509,12 +2640,12 @@ namespace AnywhereWinUI.Views
             if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(url)) return;
 
             SaveSubButton.IsEnabled = false;
-            SaveSubButton.Content = "导入同步中...";
+            SaveSubButton.Content = L.Servers_SubSyncingBtn;
 
             await ViewModel.AddSubscriptionAsync(name, url);
 
             SaveSubButton.IsEnabled = true;
-            SaveSubButton.Content = "导入并同步";
+            SaveSubButton.Content = L.Servers_SubImportSyncBtn;
 
             CancelEdit_Click(sender, e);
         }
@@ -2539,6 +2670,17 @@ namespace AnywhereWinUI.Views
 
         private void ServerProtocolInput_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+            if (ServerProtocolInput?.SelectedItem is ComboBoxItem cbi &&
+                string.Equals(cbi.Tag as string, "custom", StringComparison.OrdinalIgnoreCase))
+            {
+                string carriedName = ServerNameInput?.Text?.Trim() ?? string.Empty;
+                ServerProtocolInput.SelectedIndex = 0;
+                var existing = string.IsNullOrEmpty(_editingNodeId)
+                    ? null
+                    : NodesManager.Instance.Nodes.Find(n => n.Id == _editingNodeId);
+                _ = OpenCustomConfigEditorAsync(existing, carriedName);
+                return;
+            }
             UpdateFormFieldsVisibility();
         }
 
@@ -2622,13 +2764,15 @@ namespace AnywhereWinUI.Views
             ServerProxyChainInput.Items.Clear();
 
             // Add Direct Option
-            var directItem = new ComboBoxItem { Content = "直连 (Direct)", Tag = "" };
+            var directItem = new ComboBoxItem { Content = L.Servers_ChainDirect, Tag = "" };
             ServerProxyChainInput.Items.Add(directItem);
             ServerProxyChainInput.SelectedItem = directItem;
 
             foreach (var node in NodesManager.Instance.Nodes)
             {
                 if (!string.IsNullOrEmpty(excludeId) && node.Id == excludeId)
+                    continue;
+                if (CustomConfigService.IsCustomNode(node))
                     continue;
 
                 var item = new ComboBoxItem
@@ -2686,7 +2830,7 @@ namespace AnywhereWinUI.Views
             {
                 if (proto == "NAIVEPROXY" || proto == "SOCKS" || proto == "HTTP")
                 {
-                    ServerUuidInput.Header = "用户名 (Username)";
+                    ServerUuidInput.Header = L.Servers_HeaderUsername;
                 }
                 else if (proto == "TUIC")
                 {
@@ -2830,6 +2974,336 @@ namespace AnywhereWinUI.Views
                     ServerEncryptionInput.SelectedIndex = 0;
                 }
             }
+        }
+
+        // ================= Custom Native sing-box Config Editor =================
+
+        private void AddCustomConfig_Click(object sender, RoutedEventArgs e)
+        {
+            _ = OpenCustomConfigEditorAsync(null);
+        }
+
+        private async Task OpenCustomConfigEditorAsync(PersistedNode? existingNode, string? initialName = null)
+        {
+            _editingNodeId = existingNode?.Id ?? string.Empty;
+
+            if (CustomConfigPanelTitle != null)
+            {
+                CustomConfigPanelTitle.Text = existingNode == null ? L.CustomCfg_AddTitle : L.CustomCfg_EditTitle;
+            }
+
+            if (CustomConfigNameInput != null)
+            {
+                CustomConfigNameInput.Text = existingNode?.Name ?? initialName ?? string.Empty;
+            }
+
+            if (CustomBridgeGuiToggle != null)
+            {
+                CustomBridgeGuiToggle.IsOn = existingNode?.CustomBridgeGui ?? true;
+            }
+
+            if (CustomConfigInfoBar != null)
+            {
+                CustomConfigInfoBar.IsOpen = false;
+            }
+
+            bool hasSavedFile = existingNode != null;
+            if (OpenExternalJsonButton != null) OpenExternalJsonButton.IsEnabled = hasSavedFile;
+            if (ReloadDiskJsonButton != null) ReloadDiskJsonButton.IsEnabled = hasSavedFile;
+
+            string jsonContent = string.Empty;
+            if (existingNode != null)
+            {
+                jsonContent = await CustomConfigService.ReadConfigTextAsync(existingNode);
+            }
+
+            ShowPanel("custom_edit");
+
+            if (CustomJsonEditorBox != null)
+            {
+                CustomJsonEditorBox.Text = jsonContent;
+            }
+        }
+
+        private void ShowCustomInfoBar(InfoBarSeverity severity, string title, string? message = null)
+        {
+            if (CustomConfigInfoBar == null) return;
+            CustomConfigInfoBar.Severity = severity;
+            CustomConfigInfoBar.Title = title;
+            CustomConfigInfoBar.Message = message ?? string.Empty;
+            CustomConfigInfoBar.IsOpen = true;
+        }
+
+        private async void ImportCustomJsonFile_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                var filters = new (string Name, string Spec)[]
+                {
+                    ("JSON (*.json)", "*.json"),
+                    (L.FilePicker_AllFiles, "*.*")
+                };
+
+                string? picked = await Win32FilePickerHelper.PickSingleFileAsync(
+                    App.Current.MainWindowHandle,
+                    filters,
+                    L.CustomCfg_PickFileTitle);
+
+                if (string.IsNullOrWhiteSpace(picked) || !File.Exists(picked))
+                    return;
+
+                string rawText = await File.ReadAllTextAsync(picked, Encoding.UTF8);
+                CustomJsonEditorBox.Text = rawText;
+
+                if (string.IsNullOrWhiteSpace(CustomConfigNameInput.Text))
+                {
+                    CustomConfigNameInput.Text = Path.GetFileNameWithoutExtension(picked);
+                }
+
+                var summary = CustomConfigService.InspectConfig(rawText);
+                if (summary.IsValidJson)
+                {
+                    ShowCustomInfoBar(
+                        InfoBarSeverity.Success,
+                        L.CustomCfg_ImportedTitle,
+                        Loc.Format("CustomCfg_SummaryBannerFmt", summary.InboundCount, summary.OutboundCount, summary.RuleCount, summary.ShortSummary));
+                }
+                else
+                {
+                    ShowCustomInfoBar(InfoBarSeverity.Warning, L.CustomCfg_ImportedWithWarnTitle, summary.ParseError);
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowCustomInfoBar(InfoBarSeverity.Error, L.Servers_ImportErrorTitle, ex.Message);
+            }
+        }
+
+        private async void InsertCustomTemplate_Click(object sender, RoutedEventArgs e)
+        {
+            if (!string.IsNullOrWhiteSpace(CustomJsonEditorBox.Text))
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = L.CustomCfg_OverwriteTemplateTitle,
+                    Content = L.CustomCfg_OverwriteTemplateMsg,
+                    PrimaryButtonText = L.Dialog_OK,
+                    CloseButtonText = L.Dialog_Cancel,
+                    DefaultButton = ContentDialogButton.Close,
+                    XamlRoot = this.XamlRoot
+                };
+                var res = await dialog.WithAppTheme().ShowAsync();
+                if (res != ContentDialogResult.Primary)
+                    return;
+            }
+
+            CustomJsonEditorBox.Text = CustomConfigService.GetMinimalTemplate(AppSession.Instance.MixedPort);
+            if (string.IsNullOrWhiteSpace(CustomConfigNameInput.Text))
+            {
+                CustomConfigNameInput.Text = L.CustomCfg_DefaultName;
+            }
+            ShowCustomInfoBar(InfoBarSeverity.Informational, L.CustomCfg_TemplateInsertedTitle, string.Empty);
+        }
+
+        private void FormatCustomJson_Click(object sender, RoutedEventArgs e)
+        {
+            if (CustomConfigService.TryFormatJson(CustomJsonEditorBox.Text, out var formatted, out var error))
+            {
+                CustomJsonEditorBox.Text = formatted;
+                ShowCustomInfoBar(InfoBarSeverity.Success, L.CustomCfg_FormattedOkTitle, string.Empty);
+            }
+            else
+            {
+                ShowCustomInfoBar(InfoBarSeverity.Error, L.CustomCfg_FormatFailTitle, error);
+            }
+        }
+
+        private async void ValidateCustomJson_Click(object sender, RoutedEventArgs e)
+        {
+            if (ValidateCustomJsonButton != null) ValidateCustomJsonButton.IsEnabled = false;
+            if (ValidateCustomIcon != null) ValidateCustomIcon.Visibility = Visibility.Collapsed;
+            if (ValidateCustomSpinner != null)
+            {
+                ValidateCustomSpinner.Visibility = Visibility.Visible;
+                ValidateCustomSpinner.IsActive = true;
+            }
+
+            try
+            {
+                var (ok, msg) = await CustomConfigService.ValidateWithCoreAsync(CustomJsonEditorBox.Text);
+                ShowCustomInfoBar(
+                    ok ? InfoBarSeverity.Success : InfoBarSeverity.Error,
+                    ok ? L.CustomCfg_ValidateOkTitle : L.CustomCfg_ValidateFailTitle,
+                    msg);
+            }
+            finally
+            {
+                if (ValidateCustomSpinner != null)
+                {
+                    ValidateCustomSpinner.IsActive = false;
+                    ValidateCustomSpinner.Visibility = Visibility.Collapsed;
+                }
+                if (ValidateCustomIcon != null) ValidateCustomIcon.Visibility = Visibility.Visible;
+                if (ValidateCustomJsonButton != null) ValidateCustomJsonButton.IsEnabled = true;
+            }
+        }
+
+        private void OpenExternalCustomJson_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrEmpty(_editingNodeId)) return;
+            var node = NodesManager.Instance.Nodes.Find(n => n.Id == _editingNodeId);
+            if (node == null) return;
+
+            try
+            {
+                string path = CustomConfigService.ResolveConfigFilePath(node);
+                if (!File.Exists(path))
+                {
+                    Directory.CreateDirectory(CustomConfigService.ConfigsDirectory);
+                    File.WriteAllText(path, CustomJsonEditorBox.Text ?? string.Empty, Encoding.UTF8);
+                }
+
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = path,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                ShowCustomInfoBar(InfoBarSeverity.Error, L.CustomCfg_OpenExtFailTitle, ex.Message);
+            }
+        }
+
+        private async void ReloadCustomJsonFromDisk_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrEmpty(_editingNodeId)) return;
+            var node = NodesManager.Instance.Nodes.Find(n => n.Id == _editingNodeId);
+            if (node == null) return;
+
+            string reloaded = await CustomConfigService.ReadConfigTextAsync(node);
+            CustomJsonEditorBox.Text = reloaded;
+            ShowCustomInfoBar(InfoBarSeverity.Informational, L.CustomCfg_ReloadedTitle, string.Empty);
+        }
+
+        private void CustomJsonEditorBox_KeyDown(object sender, KeyRoutedEventArgs e)
+        {
+            if (e.Key == Windows.System.VirtualKey.Tab && sender is TextBox tb)
+            {
+                int start = tb.SelectionStart;
+                int len = tb.SelectionLength;
+                string current = tb.Text ?? string.Empty;
+                if (start >= 0 && start <= current.Length)
+                {
+                    tb.Text = current.Substring(0, start) + "  " + current.Substring(Math.Min(current.Length, start + len));
+                    tb.SelectionStart = start + 2;
+                    tb.SelectionLength = 0;
+                    e.Handled = true;
+                }
+            }
+        }
+
+        private async void SaveCustomConfig_Click(object sender, RoutedEventArgs e)
+        {
+            string name = CustomConfigNameInput.Text.Trim();
+            if (string.IsNullOrEmpty(name))
+            {
+                name = L.CustomCfg_DefaultName;
+            }
+
+            string jsonText = CustomJsonEditorBox.Text ?? string.Empty;
+            var checkSummary = CustomConfigService.InspectConfig(jsonText);
+            if (!checkSummary.IsValidJson)
+            {
+                ShowCustomInfoBar(InfoBarSeverity.Error, L.CustomCfg_SaveBlockedInvalidTitle, checkSummary.ParseError);
+                return;
+            }
+
+            SaveCustomConfigButton.IsEnabled = false;
+            try
+            {
+                PersistedNode targetNode;
+                if (string.IsNullOrEmpty(_editingNodeId))
+                {
+                    targetNode = new PersistedNode
+                    {
+                        Name = name,
+                        Protocol = CustomConfigService.ProtocolName,
+                        CustomBridgeGui = CustomBridgeGuiToggle.IsOn,
+                        SubscriptionId = string.Empty
+                    };
+                    await CustomConfigService.SaveConfigTextAsync(targetNode, jsonText);
+                    NodesManager.Instance.AddManualNode(targetNode);
+                }
+                else
+                {
+                    var found = NodesManager.Instance.Nodes.Find(n => n.Id == _editingNodeId);
+                    if (found == null)
+                    {
+                        targetNode = new PersistedNode
+                        {
+                            Id = _editingNodeId,
+                            Name = name,
+                            Protocol = CustomConfigService.ProtocolName,
+                            CustomBridgeGui = CustomBridgeGuiToggle.IsOn,
+                            SubscriptionId = string.Empty
+                        };
+                        await CustomConfigService.SaveConfigTextAsync(targetNode, jsonText);
+                        NodesManager.Instance.AddManualNode(targetNode);
+                    }
+                    else
+                    {
+                        targetNode = found;
+                        targetNode.Name = name;
+                        targetNode.Protocol = CustomConfigService.ProtocolName;
+                        targetNode.CustomBridgeGui = CustomBridgeGuiToggle.IsOn;
+                        await CustomConfigService.SaveConfigTextAsync(targetNode, jsonText);
+                        NodesManager.Instance.Save();
+                    }
+                }
+
+                _lastSelectedNodeId = targetNode.Id;
+                LoadServersList();
+
+                // Hot-reload core if currently connected to this exact custom profile
+                if (CoreManager.Instance.IsRunning && NodesManager.Instance.SelectedNodeId == targetNode.Id)
+                {
+                    string runtimeCfg = await ConfigBuilder.BuildAsync(targetNode);
+                    await CoreManager.Instance.StartAsync(runtimeCfg);
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowCustomInfoBar(InfoBarSeverity.Error, L.Servers_ImportErrorTitle, ex.Message);
+            }
+            finally
+            {
+                SaveCustomConfigButton.IsEnabled = true;
+            }
+        }
+
+        private async Task CopyCustomConfigJsonWithDialogAsync(PersistedNode node)
+        {
+            try
+            {
+                string json = await CustomConfigService.ReadConfigTextAsync(node);
+                if (!string.IsNullOrEmpty(json))
+                {
+                    var pkg = new DataPackage();
+                    pkg.SetText(json);
+                    Clipboard.SetContent(pkg);
+                }
+
+                var dialog = new ContentDialog
+                {
+                    Title = L.CustomCfg_CopiedJsonTitle,
+                    Content = L.CustomCfg_CopiedJsonMsg,
+                    CloseButtonText = L.Dialog_OK,
+                    XamlRoot = this.XamlRoot
+                };
+                await dialog.WithAppTheme().ShowAsync();
+            }
+            catch { }
         }
     }
 }

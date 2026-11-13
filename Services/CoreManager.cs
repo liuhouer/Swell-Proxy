@@ -4,8 +4,10 @@ using System.Diagnostics;
 using System.IO;
 using System.Net.NetworkInformation;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using AnywhereWinUI.Helpers;
 
 namespace AnywhereWinUI.Services
 {
@@ -14,11 +16,16 @@ namespace AnywhereWinUI.Services
         private static readonly Lazy<CoreManager> _instance = new(() => new CoreManager());
         public static CoreManager Instance => _instance.Value;
 
-        public string ExePath => Path.Combine(AppContext.BaseDirectory, "Assets", "sing-box.exe");
+        public string ExePath => CoreUpdateService.ResolveSingboxExePath();
         public string ConfigPath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "SwellProxy",
             "singbox_config.json"
+        );
+        public string ShoesConfigPath => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SwellProxy",
+            "runtime_shoes.yaml"
         );
 
         private const int LogBufferMax = 500;
@@ -96,62 +103,106 @@ namespace AnywhereWinUI.Services
             {
                 if (IsRunning) await StopInternalAsync();
 
-                // Self-healing: Kill any orphaned sing-box processes from previous crashes
-                try
+                // Self-healing: Kill any orphaned sing-box / shoes processes from previous crashes
+                foreach (var coreName in new[] { "sing-box", "shoes" })
                 {
-                    foreach (var p in Process.GetProcessesByName("sing-box"))
+                    try
                     {
-                        try { p.Kill(); } catch { }
+                        foreach (var p in Process.GetProcessesByName(coreName))
+                        {
+                            try { p.Kill(); } catch { }
+                        }
                     }
+                    catch { }
                 }
-                catch { }
 
                 LastError = string.Empty;
                 lock (_startupLogLock) { _startupLog.Clear(); }
 
-                // Ensure directory exists
-                var localDir = Path.GetDirectoryName(ConfigPath);
-                if (localDir != null)
-                {
-                    Directory.CreateDirectory(localDir);
+                // Ensure directory & shared *.srs rule-set files exist
+                var localDir = ShoesConfigBuilder.EnsureLocalRuleSetDirectory();
 
-                    // Self-healing: Copy local binary rule-sets (*.srs) from Assets/rules to LocalAppData/SwellProxy
-                    var sourceRulesDir = Path.Combine(AppContext.BaseDirectory, "Assets", "rules");
-                    if (Directory.Exists(sourceRulesDir))
+                bool useShoes = string.Equals(
+                    AppSession.Instance.ActiveCoreEngine,
+                    ShoesConfigBuilder.EngineShoes,
+                    StringComparison.OrdinalIgnoreCase);
+
+                string activeExePath = ExePath;
+                string activeConfigPath = ConfigPath;
+
+                if (useShoes)
+                {
+                    var shoesExe = CoreUpdateService.ResolveShoesExePath();
+                    if (!File.Exists(shoesExe))
                     {
-                        foreach (var file in Directory.GetFiles(sourceRulesDir, "*.srs"))
+                        AppSession.Instance.ActiveCoreEngine = ShoesConfigBuilder.EngineSingBox;
+                        AppSession.Instance.ActiveEngineFallbackReason = L.Shoes_ReasonNotInstalled;
+                        configJson = await ConfigBuilder.BuildAsync(AppSession.Instance.LastBuildNode, forceSingbox: true);
+                        useShoes = false;
+                    }
+                    else
+                    {
+                        await File.WriteAllTextAsync(ShoesConfigPath, configJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                        var (checkOk, checkErr) = await ShoesConfigBuilder.ValidateAndAutoHealAsync(shoesExe, ShoesConfigPath);
+                        if (!checkOk)
                         {
-                            var destFile = Path.Combine(localDir, Path.GetFileName(file));
-                            try
-                            {
-                                File.Copy(file, destFile, overwrite: true);
-                            }
-                            catch { }
+                            AppendLog($"[Shoes] 配置预检未通过 ({checkErr})");
+                            AppSession.Instance.ActiveCoreEngine = ShoesConfigBuilder.EngineSingBox;
+                            AppSession.Instance.ActiveEngineFallbackReason = L.Shoes_ReasonPrecheckFallback;
+                            configJson = await ConfigBuilder.BuildAsync(AppSession.Instance.LastBuildNode, forceSingbox: true);
+                            useShoes = false;
+                        }
+                        else
+                        {
+                            activeExePath = shoesExe;
+                            activeConfigPath = ShoesConfigPath;
+                            AppSession.Instance.ClashApiSecret = ShoesConfigBuilder.TryExtractClashSecret(configJson) ?? string.Empty;
                         }
                     }
                 }
 
-                // Write configuration
-                await File.WriteAllTextAsync(ConfigPath, configJson);
-
-                // In a real scenario, make sure ExePath exists.
-                // For now, we allow simulation if it is missing, or we can handle it gracefully.
-                if (!File.Exists(ExePath))
+                if (!useShoes)
                 {
-                    // Standalone Simulation fallback for visual UI demo when sing-box is not copied yet
-                    AppendLog("[系统] 未在 Assets 文件夹下检测到 sing-box.exe。启用独立 UI 仿真模式。");
-                    AppendLog("[启动] 仿真引擎启动成功...");
-                    RunningChanged?.Invoke(this, true);
-                    return true;
+                    if (!string.IsNullOrEmpty(AppSession.Instance.ActiveEngineFallbackReason))
+                    {
+                        AppendLog(string.Format(L.Shoes_FallbackLogFmt, AppSession.Instance.ActiveEngineFallbackReason));
+                    }
+
+                    // Sync ClashApiSecret from configJson after StopInternalAsync() may have cleared it
+                    SyncClashApiSecretFromConfig(configJson);
+
+                    // Write configuration
+                    await File.WriteAllTextAsync(ConfigPath, configJson);
+
+                    // In a real scenario, make sure ExePath exists.
+                    // For now, we allow simulation if it is missing, or we can handle it gracefully.
+                    if (!File.Exists(ExePath))
+                    {
+                        // Standalone Simulation fallback for visual UI demo when sing-box is not copied yet
+                        AppendLog("[系统] 未在 Assets 文件夹下检测到 sing-box.exe。启用独立 UI 仿真模式。");
+                        AppendLog("[启动] 仿真引擎启动成功...");
+                        RunningChanged?.Invoke(this, true);
+                        return true;
+                    }
                 }
 
                 try
                 {
+                    bool isCustom = !useShoes && AppSession.Instance.IsActiveNodeCustom;
+                    string coreTag = useShoes ? "shoes" : "sing-box";
+                    string workingDir = useShoes
+                        ? (Path.GetDirectoryName(activeExePath) ?? localDir)
+                        : (isCustom && !string.IsNullOrEmpty(localDir)
+                            ? localDir
+                            : Path.GetDirectoryName(ExePath)!);
+
                     var psi = new ProcessStartInfo
                     {
-                        FileName = ExePath,
-                        Arguments = $"run -c \"{ConfigPath}\"",
-                        WorkingDirectory = Path.GetDirectoryName(ExePath)!,
+                        FileName = activeExePath,
+                        Arguments = useShoes
+                            ? $"--no-reload \"{activeConfigPath}\""
+                            : $"run -c \"{activeConfigPath}\"",
+                        WorkingDirectory = workingDir,
                         CreateNoWindow = true,
                         UseShellExecute = false,
                         RedirectStandardOutput = true,
@@ -160,25 +211,44 @@ namespace AnywhereWinUI.Services
                         StandardErrorEncoding = Encoding.UTF8
                     };
 
-                    _process = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                    var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                    _process = proc;
+                    bool captureStartupLog = true;
 
-                    _process.OutputDataReceived += (_, e) =>
+                    proc.OutputDataReceived += (_, e) =>
                     {
                         if (e.Data is null) return;
-                        lock (_startupLogLock) { _startupLog.AppendLine(e.Data); }
-                        AppendLog("[sing-box] " + e.Data);
+                        if (captureStartupLog)
+                        {
+                            lock (_startupLogLock)
+                            {
+                                if (_startupLog.Length < 16384)
+                                    _startupLog.AppendLine(e.Data);
+                            }
+                        }
+                        AppendLog($"[{coreTag}] " + e.Data);
                     };
 
-                    _process.ErrorDataReceived += (_, e) =>
+                    proc.ErrorDataReceived += (_, e) =>
                     {
                         if (e.Data is null) return;
-                        lock (_startupLogLock) { _startupLog.AppendLine(e.Data); }
-                        AppendLog("[sing-box] " + e.Data);
+                        if (captureStartupLog)
+                        {
+                            lock (_startupLogLock)
+                            {
+                                if (_startupLog.Length < 16384)
+                                    _startupLog.AppendLine(e.Data);
+                            }
+                        }
+                        AppendLog($"[{coreTag}] " + e.Data);
                     };
 
-                    _process.Exited += (_, _) =>
+                    proc.Exited += (_, _) =>
                     {
-                        AppendLog("[sing-box 进程已退出]");
+                        // Ignore stale exit callbacks from a previous process replaced during restart
+                        if (!ReferenceEquals(_process, proc)) return;
+
+                        AppendLog($"[{coreTag} 进程已退出]");
                         StopStatsPolling();
                         AppSession.Instance.ClashApiSecret = string.Empty;
                         _ = Plugins.PluginManager.Instance.FireAsync(Plugins.PluginTrigger.OnCoreStopped);
@@ -195,60 +265,89 @@ namespace AnywhereWinUI.Services
                     };
 
                     // Attach the ready signal BEFORE Start() so no output line is missed.
-                    // sing-box prints "sing-box started (Xs)" once every inbound is bound.
-                    var readySignal = CoreReadySignal.Attach(_process, AppSession.Instance.MixedPort);
+                    int readyPort = isCustom
+                        ? (AppSession.Instance.ActiveCustomReadyPort ?? 0)
+                        : AppSession.Instance.MixedPort;
+                    var readySignal = CoreReadySignal.Attach(_process, readyPort);
 
                     _process.Start();
                     ChildProcessTracker.AddProcess(_process);
                     _process.BeginOutputReadLine();
                     _process.BeginErrorReadLine();
 
-                    AppendLog($"[启动] {ExePath}");
-                    AppendLog($"[配置] {ConfigPath}");
+                    AppendLog($"[启动] {activeExePath}");
+                    AppendLog($"[配置] {activeConfigPath}");
 
-                    // Wait for sing-box to confirm readiness instead of a fixed 800 ms delay.
-                    // Typical cold-start is ~200–400 ms → user sees the proxy active noticeably faster.
-                    // TimedOut (cap = 10 s) degrades gracefully to the old fixed-delay behaviour.
+                    // Wait for core to confirm readiness via TCP inbound port / ready line.
                     var signalOutcome = await readySignal.WaitAsync(TimeSpan.FromSeconds(3));
+                    captureStartupLog = false;
 
                     if (signalOutcome == CoreReadySignal.Outcome.Exited || _process.HasExited)
                     {
                         lock (_startupLogLock)
                         {
-                            LastError = _startupLog.Length > 0
+                            var rawErr = _startupLog.Length > 0
                                 ? _startupLog.ToString().Trim()
-                                : $"sing-box 立即退出（退出码 {_process.ExitCode}）";
+                                : $"{coreTag} 立即退出（退出码 {_process.ExitCode}）";
+                            _startupLog.Clear();
+                            _startupLog.Capacity = 0;
+
+                            if (!useShoes &&
+                                rawErr.Contains("nowhere", StringComparison.OrdinalIgnoreCase) &&
+                                rawErr.Contains("unknown", StringComparison.OrdinalIgnoreCase))
+                            {
+                                rawErr += "\n\n提示：官方原版 sing-box 内核不包含私有 nowhere 协议，请切换其他协议节点或在设置中恢复定制核心。";
+                            }
+
+                            LastError = rawErr;
                         }
                         AppendLog("[错误] 启动失败：" + LastError);
                         return false;
                     }
 
-                    AppendLog(signalOutcome == CoreReadySignal.Outcome.Ready
-                        ? "[启动] sing-box 就绪信号已收到"
-                        : "[启动] 等待超时，假设 sing-box 已就绪");
-
-                    RunningChanged?.Invoke(this, true);
-                    _ = Plugins.PluginManager.Instance.FireAsync(Plugins.PluginTrigger.OnCoreStarted);
-                    // Traffic from Clash downloadTotal/uploadTotal (proxy session), not whole-NIC counters.
-                    StartStatsPolling();
-                    if (AppSession.Instance.EnableSystemProxy)
+                    // Release startup error buffer immediately once core is up
+                    lock (_startupLogLock)
                     {
-                        SystemProxyManager.EnableProxy("127.0.0.1", AppSession.Instance.MixedPort);
-                        AppendLog("[SystemProxy] 系统代理已开启");
+                        _startupLog.Clear();
+                        _startupLog.Capacity = 0;
+                    }
+
+                    AppendLog(signalOutcome == CoreReadySignal.Outcome.Ready
+                        ? $"[启动] {coreTag} 就绪信号已收到"
+                        : $"[启动] 等待超时，假设 {coreTag} 已就绪");
+
+                    // Configure Windows System Proxy (and DNS cache flush) BEFORE firing RunningChanged,
+                    // so OS proxy/DNS state is settled before UI triggers AI unlock & exit IP checks.
+                    if (isCustom && AppSession.Instance.ActiveCustomSkipSystemProxy)
+                    {
+                        SystemProxyManager.DisableProxy();
+                        AppendLog("[CustomConfig] 原生配置直连或未声明本地 HTTP/Mixed 入站，已跳过系统代理修改");
+                    }
+                    else if (AppSession.Instance.EnableSystemProxy)
+                    {
+                        int sysProxyPort = isCustom
+                            ? (AppSession.Instance.ActiveCustomHttpProxyPort ?? AppSession.Instance.MixedPort)
+                            : AppSession.Instance.MixedPort;
+                        SystemProxyManager.EnableProxy("127.0.0.1", sysProxyPort);
+                        AppendLog($"[SystemProxy] 系统代理已开启 (127.0.0.1:{sysProxyPort})");
                     }
                     else
                     {
                         SystemProxyManager.DisableProxy();
                     }
 
-                    if (AppSession.Instance.EnableTunMode)
+                    if (AppSession.Instance.EnableTunMode || (isCustom && AppSession.Instance.ActiveCustomHasTun))
                     {
                         AppendLog("[TUN] TUN 模式已激活");
                     }
-                    else if (!AppSession.Instance.EnableSystemProxy)
+                    else if (!AppSession.Instance.EnableSystemProxy || (isCustom && AppSession.Instance.ActiveCustomSkipSystemProxy))
                     {
                         AppendLog("[Local] 仅本地代理运行");
                     }
+
+                    StartStatsPolling();
+                    RunningChanged?.Invoke(this, true);
+                    _ = Plugins.PluginManager.Instance.FireAsync(Plugins.PluginTrigger.OnCoreStarted);
                     return true;
                 }
                 catch (Exception ex)
@@ -277,8 +376,31 @@ namespace AnywhereWinUI.Services
             }
         }
 
+        private static void SyncClashApiSecretFromConfig(string configJson)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(configJson, new JsonDocumentOptions
+                {
+                    CommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true
+                });
+                if (doc.RootElement.TryGetProperty("experimental", out var exp) &&
+                    exp.TryGetProperty("clash_api", out var clashApi) &&
+                    clashApi.TryGetProperty("secret", out var secretProp) &&
+                    secretProp.ValueKind == JsonValueKind.String)
+                {
+                    AppSession.Instance.ClashApiSecret = secretProp.GetString() ?? string.Empty;
+                }
+            }
+            catch { }
+        }
+
         private Task StopInternalAsync()
         {
+            var proc = _process;
+            _process = null;
+
             StopStatsPolling();
             AppSession.Instance.ClashApiSecret = string.Empty;
             if (AppSession.Instance.EnableTunMode)
@@ -291,7 +413,7 @@ namespace AnywhereWinUI.Services
                 SystemProxyManager.DisableProxy();
             }
 
-            if (_process is null)
+            if (proc is null)
             {
                 // Fallback simulation state
                 AppendLog("[系统] 仿真引擎已停止...");
@@ -301,16 +423,16 @@ namespace AnywhereWinUI.Services
 
             try
             {
-                if (!_process.HasExited)
+                if (!proc.HasExited)
                 {
                     // Give plugins a chance to react before the core is killed
                     _ = Plugins.PluginManager.Instance.FireAsync(Plugins.PluginTrigger.OnBeforeCoreStop);
-                    _process.Kill(entireProcessTree: true);
+                    proc.Kill(entireProcessTree: true);
                 }
 
                 // Wait up to 3 s; if the process still hasn't exited, abandon it and move on
                 // so we never block the caller indefinitely.
-                if (!_process.WaitForExit(3000))
+                if (!proc.WaitForExit(3000))
                 {
                     AppendLog("[警告] sing-box 进程未在 3 秒内退出，强制放弃等待。");
                 }
@@ -318,8 +440,7 @@ namespace AnywhereWinUI.Services
             catch { }
             finally
             {
-                _process.Dispose();
-                _process = null;
+                proc.Dispose();
             }
 
             AppendLog("[已停止]");
@@ -369,6 +490,10 @@ namespace AnywhereWinUI.Services
                                 var (down, up, downSpeed, upSpeed) = _proxyTraffic.Apply(message, elapsed);
                                 TrafficUpdated?.Invoke(this, (down, up, downSpeed, upSpeed));
                             }
+
+                            // Reuse the same 1s snapshot for ConnectionsPage / TopologyGraphControl
+                            // so SingboxApiClient does not need a duplicate HTTP polling loop.
+                            SingboxApiClient.Instance.PublishConnectionsSnapshot(message);
                         }
 
                         await Task.Delay(1000, token);

@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using AnywhereWinUI.Helpers;
 using AnywhereWinUI.Services;
 using AnywhereWinUI.Views;
 using Microsoft.UI;
@@ -123,13 +124,25 @@ namespace AnywhereWinUI.ViewModels
 
             foreach (var node in nodes)
             {
-                if (!NodeLinkParser.TrySplitHostPort(node.Host, out var hostPart, out var portPart))
-                {
-                    Debug.WriteLine($"[ServersViewModel] Skipping node with invalid host: {node.Name} ({node.Host})");
-                    continue;
-                }
+                bool isCustom = CustomConfigService.IsCustomNode(node);
+                string hostPart;
+                int portPart;
 
-                if (portPart == 0) portPart = 443;
+                if (isCustom)
+                {
+                    hostPart = string.IsNullOrWhiteSpace(node.Host) ? "sing-box JSON" : node.Host;
+                    portPart = 0;
+                }
+                else
+                {
+                    if (!NodeLinkParser.TrySplitHostPort(node.Host, out hostPart, out portPart))
+                    {
+                        Debug.WriteLine($"[ServersViewModel] Skipping node with invalid host: {node.Name} ({node.Host})");
+                        continue;
+                    }
+
+                    if (portPart == 0) portPart = 443;
+                }
 
                 var item = new ServerEntryItem
                 {
@@ -141,7 +154,7 @@ namespace AnywhereWinUI.ViewModels
                     SubscriptionId = node.SubscriptionId ?? string.Empty,
                     Network = node.Network ?? string.Empty,
                     IsFavorite = node.IsFavorite,
-                    PingText = "未测试",
+                    PingText = isCustom ? L.CustomCfg_ListBadge : L.Servers_PingUntested,
                     ActiveIndicatorVisibility = (node.Id == currentSelectedId && isRunning) ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed
                 };
                 AllServers.Add(item);
@@ -227,12 +240,12 @@ namespace AnywhereWinUI.ViewModels
             var selected = string.IsNullOrWhiteSpace(SelectedGroupFilterId) ? AllFilterId : SelectedGroupFilterId;
 
             GroupFilters.Clear();
-            GroupFilters.Add(new ServerGroupFilterItem { Id = AllFilterId, Name = "全部服务器" });
-            GroupFilters.Add(new ServerGroupFilterItem { Id = FavoritesFilterId, Name = "收藏列表" });
+            GroupFilters.Add(new ServerGroupFilterItem { Id = AllFilterId, Name = L.Servers_FilterAll });
+            GroupFilters.Add(new ServerGroupFilterItem { Id = FavoritesFilterId, Name = L.Servers_FilterFavorites });
 
             if (AllServers.Any(s => IsManualOrDetached(s.SubscriptionId)))
             {
-                GroupFilters.Add(new ServerGroupFilterItem { Id = ManualFilterId, Name = "自建列表" });
+                GroupFilters.Add(new ServerGroupFilterItem { Id = ManualFilterId, Name = L.Servers_FilterManual });
             }
 
             foreach (var sub in Subscriptions)
@@ -243,7 +256,7 @@ namespace AnywhereWinUI.ViewModels
                 GroupFilters.Add(new ServerGroupFilterItem
                 {
                     Id = sub.Id,
-                    Name = string.IsNullOrWhiteSpace(sub.Name) ? "未命名订阅" : sub.Name
+                    Name = string.IsNullOrWhiteSpace(sub.Name) ? L.Servers_UnnamedSub : sub.Name
                 });
             }
 
@@ -301,12 +314,12 @@ namespace AnywhereWinUI.ViewModels
         [RelayCommand]
         private async Task TestSingleLatencyAsync(ServerEntryItem item)
         {
-            if (item == null) return;
+            if (item == null || item.IsCustom) return;
 
             _dispatcherQueue.TryEnqueue(() =>
             {
                 item.LatencyMs = null;
-                item.PingText = "测试中...";
+                item.PingText = L.Servers_PingTesting;
                 item.PingColor = new SolidColorBrush(Colors.Orange);
             });
 
@@ -317,7 +330,7 @@ namespace AnywhereWinUI.ViewModels
                 if (result.Status != LatencyProbeStatus.Success)
                 {
                     item.LatencyMs = -1;
-                    item.PingText = result.Status == LatencyProbeStatus.Timeout ? "超时" : "失败";
+                    item.PingText = result.Status == LatencyProbeStatus.Timeout ? L.Servers_PingTimeout : L.Servers_PingFailed;
                     item.PingColor = new SolidColorBrush(Colors.Red);
 
                     // Also update selected server property if this is the selected one, so UI bound to it can update
@@ -390,6 +403,29 @@ namespace AnywhereWinUI.ViewModels
             var node = NodesManager.Instance.Nodes.Find(n => n.Id == server.Id);
             if (node != null && isRunning)
             {
+                if (CustomConfigService.RequiresTunAdmin(node))
+                {
+                    var xamlRoot = MainWindow.Instance?.Content?.XamlRoot;
+                    if (xamlRoot != null)
+                    {
+                        var dialog = new Microsoft.UI.Xaml.Controls.ContentDialog
+                        {
+                            Title = L.Tun_AdminRequiredTitle,
+                            Content = L.Tun_AdminRequiredMsg,
+                            PrimaryButtonText = L.Tun_AdminConfirmBtn,
+                            CloseButtonText = L.Dialog_Cancel,
+                            XamlRoot = xamlRoot
+                        };
+                        var res = await dialog.WithAppTheme().ShowAsync();
+                        if (res == Microsoft.UI.Xaml.Controls.ContentDialogResult.Primary)
+                        {
+                            await CoreManager.Instance.StopAsync();
+                            Helpers.AdminHelper.RestartAsAdmin("--auto-start-proxy");
+                        }
+                    }
+                    return;
+                }
+
                 try
                 {
                     string realConfig = await ConfigBuilder.BuildAsync(node);
@@ -501,6 +537,28 @@ namespace AnywhereWinUI.ViewModels
         {
             if (string.IsNullOrWhiteSpace(text)) return (0, 0);
 
+            var trimmedWhole = text.TrimStart('\uFEFF').TrimStart();
+            bool startsWithHttpUrl =
+                trimmedWhole.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                trimmedWhole.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+
+            // 若直接粘贴了整份 sing-box JSON 或 Clash YAML 配置文本，直接批量解析导入手动节点
+            if (!startsWithHttpUrl &&
+                (trimmedWhole.StartsWith("{", StringComparison.Ordinal) ||
+                 trimmedWhole.StartsWith("[", StringComparison.Ordinal) ||
+                 ClashSubscriptionParser.LooksLikeClashYaml(trimmedWhole)))
+            {
+                var docNodes = NodesManager.Instance.ParseSubscriptionContent(trimmedWhole, string.Empty);
+                if (docNodes.Count > 0)
+                {
+                    NodesManager.Instance.Nodes.AddRange(docNodes);
+                    NodesManager.Instance.Save();
+                    LoadSubscriptions();
+                    LoadServersList();
+                    return (docNodes.Count, 0);
+                }
+            }
+
             var lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
             int addedNodesCount = 0;
             int addedSubsCount = 0;
@@ -514,7 +572,7 @@ namespace AnywhereWinUI.ViewModels
                     line.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 {
                     // 作为订阅处理
-                    string subName = $"订阅_{DateTime.Now:MMdd_HHmm}";
+                    string subName = $"{L.Servers_AutoSubPrefix}_{DateTime.Now:MMdd_HHmm}";
                     if (addedSubsCount > 0)
                     {
                         subName += $"_{addedSubsCount + 1}";
@@ -545,6 +603,17 @@ namespace AnywhereWinUI.ViewModels
                         NodesManager.Instance.Nodes.Add(parsedNode);
                         addedNodesCount++;
                     }
+                }
+            }
+
+            // 兜底：若用户直接粘贴了未解码的整段 Base64 订阅内容
+            if (addedNodesCount == 0 && addedSubsCount == 0 && !startsWithHttpUrl)
+            {
+                var b64Nodes = NodesManager.Instance.ParseSubscriptionContent(trimmedWhole, string.Empty);
+                if (b64Nodes.Count > 0)
+                {
+                    NodesManager.Instance.Nodes.AddRange(b64Nodes);
+                    addedNodesCount = b64Nodes.Count;
                 }
             }
 
