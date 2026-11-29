@@ -7,6 +7,8 @@ using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.ApplicationModel.DataTransfer;
 using WinUIEx;
 using AnywhereWinUI.Services;
 
@@ -846,6 +848,57 @@ namespace AnywhereWinUI
             };
             privacyItem.Click += async (_, _) => await TogglePrivacyFromTrayAsync();
             flyout.Items.Add(privacyItem);
+
+            flyout.Items.Add(new MenuFlyoutSeparator());
+
+            var copyProxyItem = new MenuFlyoutItem { Text = "复制终端代理命令" };
+            copyProxyItem.Click += (_, _) =>
+            {
+                int port = AppSession.Instance.MixedPort;
+                string psCmd = $"$env:HTTP_PROXY=\"http://127.0.0.1:{port}\"; $env:HTTPS_PROXY=\"http://127.0.0.1:{port}\"";
+                string bashCmd = $"export http_proxy=http://127.0.0.1:{port} https_proxy=http://127.0.0.1:{port}";
+                string text = $"# PowerShell\r\n{psCmd}\r\n\r\n# Bash / WSL / Git Bash\r\n{bashCmd}";
+                var pkg = new DataPackage();
+                pkg.SetText(text);
+                Clipboard.SetContent(pkg);
+            };
+            flyout.Items.Add(copyProxyItem);
+
+            flyout.Items.Add(new MenuFlyoutSeparator());
+
+            var currentMode = AppSession.Instance.RoutingMode;
+
+            var smartItem = new MenuFlyoutItem { Text = (currentMode == "smart" ? "✓ " : "") + "智能分流" };
+            smartItem.Click += async (_, _) => await SetRoutingModeFromTray("smart");
+            flyout.Items.Add(smartItem);
+
+            var globalItem = new MenuFlyoutItem { Text = (currentMode == "global" ? "✓ " : "") + "全局路由" };
+            globalItem.Click += async (_, _) => await SetRoutingModeFromTray("global");
+            flyout.Items.Add(globalItem);
+
+            var directItem = new MenuFlyoutItem { Text = (currentMode == "direct" ? "✓ " : "") + "直接连接" };
+            directItem.Click += async (_, _) => await SetRoutingModeFromTray("direct");
+            flyout.Items.Add(directItem);
+
+            if (CoreManager.Instance.IsRunning)
+            {
+                var stopItem = new MenuFlyoutItem { Text = "关闭代理" };
+                stopItem.Click += async (_, _) =>
+                {
+                    if (CoreManager.Instance.IsRunning)
+                    {
+                        CoreManager.Instance.AppendLog("[系统] 通过托盘菜单关闭代理...");
+                        await CoreManager.Instance.StopAsync();
+                    }
+                };
+                flyout.Items.Add(stopItem);
+            }
+            else
+            {
+                var startItem = new MenuFlyoutItem { Text = "打开代理" };
+                startItem.Click += async (_, _) => await StartProxyFromTray();
+                flyout.Items.Add(startItem);
+            }
 
             flyout.Items.Add(new MenuFlyoutSeparator());
 
