@@ -1271,9 +1271,11 @@ namespace AnywhereWinUI
                     VisibilityToUserChanged?.Invoke(this, true);
                     SetShownInSwitchersSafe(true);
                     AppWindow.Show();
-                    Activate();
-                    NativeMethods.SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
                 }
+
+                Activate();
+                AppWindow.MoveInZOrderAtTop();
+                NativeMethods.SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
                 return;
             }
 
