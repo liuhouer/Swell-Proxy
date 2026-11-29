@@ -37,6 +37,7 @@ namespace AnywhereWinUI.ViewModels
 
         private readonly LatencyProbeService _latencyProbeService;
         private readonly DispatcherQueue _dispatcherQueue;
+        private volatile bool _isBatchPinging;
 
         [ObservableProperty]
         private ObservableCollection<ServerEntryItem> _allServers = new();
@@ -80,18 +81,57 @@ namespace AnywhereWinUI.ViewModels
             {
                 _selectedGroupFilterId = savedId;
             }
+            if (Helpers.LocalSettingsHelper.TryGetValue<int>("SelectedServerSortMode", out var savedSort) &&
+                Enum.IsDefined(typeof(ServerSortMode), savedSort))
+            {
+                _sortMode = (ServerSortMode)savedSort;
+            }
 
             // LoadSubscriptions() → RebuildGroupFilters() 第1次
             // LoadServersList()   → RebuildGroupFilters() + ApplyFilters() 第2次
             // 不需要在此处额外再调用，避免三次重复重建
             LoadSubscriptions();
             LoadServersList();
+
+            ProtocolColorStore.ColorsChanged += (_, _) =>
+            {
+                _dispatcherQueue?.TryEnqueue(() =>
+                {
+                    foreach (var s in AllServers)
+                        s.NotifyProtocolColorChanged();
+                });
+            };
+
+            CoreManager.Instance.ActiveNodeChanged += (_, _) =>
+            {
+                _dispatcherQueue?.TryEnqueue(SyncActiveNodeIndicators);
+            };
+        }
+
+        public void SyncActiveNodeIndicators()
+        {
+            string currentSelectedId = NodesManager.Instance.SelectedNodeId;
+            bool isRunning = CoreManager.Instance.IsRunning;
+            bool isAuto = AppSession.Instance.IsAutoNodeSelect;
+            SelectedNodeId = currentSelectedId;
+
+            foreach (var s in AllServers)
+            {
+                s.ActiveIndicatorVisibility = (!isAuto && s.Id == currentSelectedId && isRunning)
+                    ? Microsoft.UI.Xaml.Visibility.Visible
+                    : Microsoft.UI.Xaml.Visibility.Collapsed;
+            }
+
+            if (SortMode == ServerSortMode.Active)
+            {
+                ApplyFilters();
+            }
         }
 
         public void LoadSubscriptions()
         {
             Subscriptions.Clear();
-            foreach (var s in NodesManager.Instance.Subscriptions)
+            foreach (var s in NodesManager.Instance.GetSubscriptionsSnapshot())
             {
                 Subscriptions.Add(s);
             }
@@ -110,17 +150,36 @@ namespace AnywhereWinUI.ViewModels
             ApplyFilters();
         }
 
+        public string? ActiveGroupFilterDisplayName
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(SelectedGroupFilterId) || SelectedGroupFilterId == AllFilterId)
+                    return null;
+                return GroupFilters.FirstOrDefault(g => string.Equals(g.Id, SelectedGroupFilterId, StringComparison.Ordinal))?.Name;
+            }
+        }
+
         partial void OnSortModeChanged(ServerSortMode value)
         {
+            Helpers.LocalSettingsHelper.SetValue("SelectedServerSortMode", (int)value);
             ApplyFilters();
         }
 
         public void LoadServersList()
         {
+            var prevById = new System.Collections.Generic.Dictionary<string, ServerEntryItem>(AllServers.Count, StringComparer.Ordinal);
+            foreach (var existing in AllServers)
+            {
+                if (!string.IsNullOrEmpty(existing.Id))
+                    prevById[existing.Id] = existing;
+            }
+
             AllServers.Clear();
-            var nodes = NodesManager.Instance.Nodes;
+            var nodes = NodesManager.Instance.GetNodesSnapshot();
             string currentSelectedId = NodesManager.Instance.SelectedNodeId;
             bool isRunning = CoreManager.Instance.IsRunning;
+            bool isAuto = AppSession.Instance.IsAutoNodeSelect;
 
             foreach (var node in nodes)
             {
@@ -144,6 +203,27 @@ namespace AnywhereWinUI.ViewModels
                     if (portPart == 0) portPart = 443;
                 }
 
+                string subId = node.SubscriptionId ?? string.Empty;
+                string net = node.Network ?? string.Empty;
+                var activeVis = (!isAuto && node.Id == currentSelectedId && isRunning)
+                    ? Microsoft.UI.Xaml.Visibility.Visible
+                    : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+                if (prevById.TryGetValue(node.Id, out var prev) &&
+                    string.Equals(prev.Name, node.Name, StringComparison.Ordinal) &&
+                    string.Equals(prev.Host, hostPart, StringComparison.Ordinal) &&
+                    prev.Port == portPart &&
+                    string.Equals(prev.Protocol, node.Protocol, StringComparison.Ordinal) &&
+                    string.Equals(prev.SubscriptionId, subId, StringComparison.Ordinal) &&
+                    string.Equals(prev.Network, net, StringComparison.Ordinal))
+                {
+                    // Reuse unchanged item instance so tested LatencyMs/PingColor & ListView container survive!
+                    prev.IsFavorite = node.IsFavorite;
+                    prev.ActiveIndicatorVisibility = activeVis;
+                    AllServers.Add(prev);
+                    continue;
+                }
+
                 var item = new ServerEntryItem
                 {
                     Id = node.Id,
@@ -151,11 +231,11 @@ namespace AnywhereWinUI.ViewModels
                     Host = hostPart,
                     Port = portPart,
                     Protocol = node.Protocol,
-                    SubscriptionId = node.SubscriptionId ?? string.Empty,
-                    Network = node.Network ?? string.Empty,
+                    SubscriptionId = subId,
+                    Network = net,
                     IsFavorite = node.IsFavorite,
                     PingText = isCustom ? L.CustomCfg_ListBadge : L.Servers_PingUntested,
-                    ActiveIndicatorVisibility = (node.Id == currentSelectedId && isRunning) ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed
+                    ActiveIndicatorVisibility = activeVis
                 };
                 AllServers.Add(item);
             }
@@ -201,28 +281,97 @@ namespace AnywhereWinUI.ViewModels
                 _ => query
             };
 
-            // Snapshot the currently-selected item's ID before we clear the collection.
-            // FilteredServers.Clear() causes the ListView to fire SelectionChanged(null),
-            // which would reset the detail panel to "empty". By restoring SelectedServer
-            // after rebuilding we keep the UI in the correct state — this is especially
-            // important when a latency test completes and calls ApplyFilters() to re-sort
-            // while the user already has a node selected.
-            var previousSelectedId = SelectedServer?.Id;
+            var desired = query.ToList();
+            SyncFilteredServersInPlace(desired);
+        }
 
-            FilteredServers.Clear();
-            foreach (var item in query)
+        /// <summary>
+        /// Incrementally synchronizes FilteredServers using Move/Insert/RemoveAt instead of Clear(),
+        /// preserving ListView container virtualization and preventing SelectedItem drop / re-ping loops.
+        /// </summary>
+        private void SyncFilteredServersInPlace(System.Collections.Generic.List<ServerEntryItem> desired)
+        {
+            if (desired.Count == 0)
             {
-                FilteredServers.Add(item);
+                if (FilteredServers.Count > 0)
+                    FilteredServers.Clear();
+                return;
             }
 
-            // Restore the selection so the view doesn't snap back to "empty".
-            if (previousSelectedId != null)
+            if (FilteredServers.Count == 0 || Math.Abs(FilteredServers.Count - desired.Count) > 120)
             {
-                var restored = FilteredServers.FirstOrDefault(s => s.Id == previousSelectedId);
-                if (restored != null && SelectedServer != restored)
+                var previousSelectedId = SelectedServer?.Id;
+                FilteredServers.Clear();
+                foreach (var item in desired)
+                    FilteredServers.Add(item);
+
+                if (previousSelectedId != null)
                 {
-                    SelectedServer = restored;
+                    var restored = FilteredServers.FirstOrDefault(s => s.Id == previousSelectedId);
+                    if (restored != null && SelectedServer != restored)
+                        SelectedServer = restored;
                 }
+                return;
+            }
+
+            var desiredIds = new System.Collections.Generic.HashSet<string>(
+                desired.Select(x => x.Id),
+                StringComparer.Ordinal);
+            var seenIds = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+
+            for (int i = 0; i < FilteredServers.Count;)
+            {
+                string id = FilteredServers[i].Id;
+                if (!desiredIds.Contains(id) || !seenIds.Add(id))
+                {
+                    FilteredServers.RemoveAt(i);
+                }
+                else
+                {
+                    i++;
+                }
+            }
+
+            for (int i = 0; i < desired.Count; i++)
+            {
+                var targetItem = desired[i];
+                if (i < FilteredServers.Count &&
+                    string.Equals(FilteredServers[i].Id, targetItem.Id, StringComparison.Ordinal))
+                {
+                    if (!ReferenceEquals(FilteredServers[i], targetItem))
+                    {
+                        FilteredServers[i] = targetItem;
+                    }
+                    continue;
+                }
+
+                int existingIdx = -1;
+                for (int j = i + 1; j < FilteredServers.Count; j++)
+                {
+                    if (string.Equals(FilteredServers[j].Id, targetItem.Id, StringComparison.Ordinal))
+                    {
+                        existingIdx = j;
+                        break;
+                    }
+                }
+
+                if (existingIdx >= 0)
+                {
+                    FilteredServers.Move(existingIdx, i);
+                    if (!ReferenceEquals(FilteredServers[i], targetItem))
+                    {
+                        FilteredServers[i] = targetItem;
+                    }
+                }
+                else
+                {
+                    FilteredServers.Insert(i, targetItem);
+                }
+            }
+
+            while (FilteredServers.Count > desired.Count)
+            {
+                FilteredServers.RemoveAt(FilteredServers.Count - 1);
             }
         }
 
@@ -284,32 +433,39 @@ namespace AnywhereWinUI.ViewModels
         [RelayCommand]
         private async Task PingAllServersAsync()
         {
-            // BUG-7 fix: 先快照，防止 ping 期间 ApplyFilters() 重建集合引发 "集合已被修改" 异常
             var snapshot = FilteredServers.ToArray();
-            using var semaphore = new System.Threading.SemaphoreSlim(10);
-            var tasks = snapshot.Select(async item =>
+            _isBatchPinging = true;
+            int maxParallel = AppSession.Instance.EnableUrlTestLatency && CoreManager.Instance.IsRunning ? 6 : 12;
+            try
             {
-                await semaphore.WaitAsync();
-                try
+                using var semaphore = new System.Threading.SemaphoreSlim(maxParallel);
+                var tasks = snapshot.Select(async item =>
                 {
-                    await TestSingleLatencyAsync(item);
-                }
-                finally
-                {
-                    semaphore.Release();
-                }
-            }).ToList();
+                    await semaphore.WaitAsync();
+                    try
+                    {
+                        await TestSingleLatencyAsync(item);
+                    }
+                    finally
+                    {
+                        semaphore.Release();
+                    }
+                }).ToList();
 
-            await Task.WhenAll(tasks);
-
-            _dispatcherQueue.TryEnqueue(() =>
+                await Task.WhenAll(tasks);
+            }
+            finally
             {
+                _isBatchPinging = false;
                 if (SortMode == ServerSortMode.Latency)
                 {
-                    ApplyFilters();
+                    _dispatcherQueue?.TryEnqueue(ApplyFilters);
                 }
-            });
+            }
         }
+
+        private static Brush ResolveSemanticPingBrush(string key, Windows.UI.Color fallback)
+            => Helpers.ContentDialogExtensions.LookupThemeBrush(key, Helpers.ContentDialogExtensions.IsDarkThemeActive(), fallback);
 
         [RelayCommand]
         private async Task TestSingleLatencyAsync(ServerEntryItem item)
@@ -320,10 +476,35 @@ namespace AnywhereWinUI.ViewModels
             {
                 item.LatencyMs = null;
                 item.PingText = L.Servers_PingTesting;
-                item.PingColor = new SolidColorBrush(Colors.Orange);
+                item.PingColor = ResolveSemanticPingBrush("SystemFillColorCautionBrush", Colors.Orange);
             });
 
-            var result = await _latencyProbeService.ProbeAsync(item.Protocol, item.Host, item.Port, TimeSpan.FromSeconds(3));
+            bool usedUrlTest = false;
+            int? trueUrlTestDelay = null;
+            if (AppSession.Instance.EnableUrlTestLatency &&
+                CoreManager.Instance.IsRunning &&
+                string.Equals(AppSession.Instance.ActiveCoreEngine, ShoesConfigBuilder.EngineSingBox, StringComparison.OrdinalIgnoreCase) &&
+                !AppSession.Instance.IsActiveNodeCustom &&
+                AppSession.Instance.CanHotSwitchTo(item.Id))
+            {
+                trueUrlTestDelay = await SingboxApiClient.Instance.ProbeOutboundDelayAsync(item.Id, 3500);
+                if (trueUrlTestDelay.HasValue)
+                {
+                    usedUrlTest = true;
+                }
+            }
+
+            LatencyProbeResult result;
+            if (usedUrlTest)
+            {
+                result = trueUrlTestDelay is > 0
+                    ? new LatencyProbeResult { Status = LatencyProbeStatus.Success, Milliseconds = trueUrlTestDelay.Value }
+                    : new LatencyProbeResult { Status = LatencyProbeStatus.Timeout };
+            }
+            else
+            {
+                result = await _latencyProbeService.ProbeAsync(item.Protocol, item.Host, item.Port, TimeSpan.FromSeconds(3));
+            }
 
             _dispatcherQueue.TryEnqueue(() =>
             {
@@ -331,9 +512,8 @@ namespace AnywhereWinUI.ViewModels
                 {
                     item.LatencyMs = -1;
                     item.PingText = result.Status == LatencyProbeStatus.Timeout ? L.Servers_PingTimeout : L.Servers_PingFailed;
-                    item.PingColor = new SolidColorBrush(Colors.Red);
+                    item.PingColor = ResolveSemanticPingBrush("SystemFillColorCriticalBrush", Colors.Red);
 
-                    // Also update selected server property if this is the selected one, so UI bound to it can update
                     if (SelectedServer == item)
                     {
                         OnPropertyChanged(nameof(SelectedServer));
@@ -344,11 +524,13 @@ namespace AnywhereWinUI.ViewModels
                     int delay = result.Milliseconds ?? 0;
                     item.LatencyMs = delay;
                     item.PingText = $"{delay} ms";
-                    
-                    SolidColorBrush colorBrush;
-                    if (delay < 100) colorBrush = new SolidColorBrush(Colors.Green);
-                    else if (delay < 300) colorBrush = new SolidColorBrush(Colors.Orange);
-                    else colorBrush = new SolidColorBrush(Colors.Red);
+
+                    int greenMax = usedUrlTest ? 220 : 120;
+                    int cautionMax = usedUrlTest ? 450 : 300;
+                    Brush colorBrush;
+                    if (delay < greenMax) colorBrush = ResolveSemanticPingBrush("SystemFillColorSuccessBrush", Colors.Green);
+                    else if (delay < cautionMax) colorBrush = ResolveSemanticPingBrush("SystemFillColorCautionBrush", Colors.Orange);
+                    else colorBrush = ResolveSemanticPingBrush("SystemFillColorCriticalBrush", Colors.Red);
 
                     item.PingColor = colorBrush;
 
@@ -359,7 +541,11 @@ namespace AnywhereWinUI.ViewModels
                 }
 
                 // Latency re-sort is now handled only after PingAllServersAsync completes,
-                // so individual latency tests no longer trigger re-sorting.
+                // so individual latency tests only trigger re-sorting when not batch-pinging.
+                if (!_isBatchPinging && SortMode == ServerSortMode.Latency)
+                {
+                    ApplyFilters();
+                }
             });
         }
 
@@ -368,84 +554,113 @@ namespace AnywhereWinUI.ViewModels
         {
             if (server == null) return;
 
-            string previousActiveId = NodesManager.Instance.SelectedNodeId;
             bool isRunning = CoreManager.Instance.IsRunning;
+            var node = NodesManager.Instance.FindNode(server.Id);
+            if (node == null) return;
 
-            // Set as active selected node in NodesManager
-            NodesManager.Instance.SelectedNodeId = server.Id;
-            SelectedNodeId = server.Id;
-            NodesManager.Instance.Save();
-
-            // Reload active indicators
-            foreach (var s in AllServers)
+            if (isRunning && CustomConfigService.RequiresTunAdmin(node))
             {
-                s.ActiveIndicatorVisibility = (s.Id == server.Id && isRunning) ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
-            }
-
-            if (SortMode == ServerSortMode.Active)
-            {
-                ApplyFilters();
-            }
-
-            // Sync with AppSession active properties
-            AppSession.Instance.SelectedNodeName = server.Name;
-            AppSession.Instance.SelectedNodeProtocol = server.Protocol;
-            AppSession.Instance.SelectedNodeHost = server.HostPortDisplay;
-
-            // If the engine is already running and the selected node is exactly the previous active node,
-            // we don't need to trigger a redundant restart.
-            if (isRunning && previousActiveId == server.Id)
-            {
+                var xamlRoot = MainWindow.Instance?.Content?.XamlRoot;
+                if (xamlRoot != null)
+                {
+                    var dialog = new Microsoft.UI.Xaml.Controls.ContentDialog
+                    {
+                        Title = L.Tun_AdminRequiredTitle,
+                        Content = L.Tun_AdminRequiredMsg,
+                        PrimaryButtonText = L.Tun_AdminConfirmBtn,
+                        CloseButtonText = L.Dialog_Cancel,
+                        XamlRoot = xamlRoot
+                    };
+                    var res = await dialog.WithAppTheme().ShowAsync();
+                    if (res == Microsoft.UI.Xaml.Controls.ContentDialogResult.Primary)
+                    {
+                        NodesManager.Instance.SelectedNodeId = server.Id;
+                        NodesManager.Instance.Save();
+                        await CoreManager.Instance.StopAsync();
+                        Helpers.AdminHelper.RestartAsAdmin("--auto-start-proxy");
+                    }
+                }
                 return;
             }
 
-            // Trigger proxy config update if running and node has changed
-            var node = NodesManager.Instance.Nodes.Find(n => n.Id == server.Id);
-            if (node != null && isRunning)
+            bool switchedOk = true;
+            string switchErr = string.Empty;
+            try
             {
-                if (CustomConfigService.RequiresTunAdmin(node))
+                switchedOk = await CoreManager.Instance.SwitchToNodeAsync(node);
+                if (!switchedOk)
                 {
-                    var xamlRoot = MainWindow.Instance?.Content?.XamlRoot;
-                    if (xamlRoot != null)
-                    {
-                        var dialog = new Microsoft.UI.Xaml.Controls.ContentDialog
-                        {
-                            Title = L.Tun_AdminRequiredTitle,
-                            Content = L.Tun_AdminRequiredMsg,
-                            PrimaryButtonText = L.Tun_AdminConfirmBtn,
-                            CloseButtonText = L.Dialog_Cancel,
-                            XamlRoot = xamlRoot
-                        };
-                        var res = await dialog.WithAppTheme().ShowAsync();
-                        if (res == Microsoft.UI.Xaml.Controls.ContentDialogResult.Primary)
-                        {
-                            await CoreManager.Instance.StopAsync();
-                            Helpers.AdminHelper.RestartAsAdmin("--auto-start-proxy");
-                        }
-                    }
-                    return;
+                    switchErr = CoreManager.Instance.LastError;
                 }
+            }
+            catch (Exception ex)
+            {
+                switchedOk = false;
+                switchErr = ex.Message;
+                System.Diagnostics.Debug.WriteLine($"Error switching node: {ex}");
+            }
 
-                try
+            SelectedNodeId = NodesManager.Instance.SelectedNodeId;
+            SyncActiveNodeIndicators();
+
+            if (isRunning && !switchedOk)
+            {
+                var xamlRoot = MainWindow.Instance?.Content?.XamlRoot;
+                if (xamlRoot != null)
                 {
-                    string realConfig = await ConfigBuilder.BuildAsync(node);
-                    await CoreManager.Instance.StartAsync(realConfig);
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"Error starting core on node switch: {ex}");
+                    string content = !string.IsNullOrWhiteSpace(switchErr)
+                        ? string.Format(L.Core_StartFailedWithError, switchErr)
+                        : L.Core_StartFailedDashboard;
+                    var dialog = new Microsoft.UI.Xaml.Controls.ContentDialog
+                    {
+                        Title = L.Core_StartFailedTitle,
+                        Content = content,
+                        CloseButtonText = L.Dialog_OK,
+                        XamlRoot = xamlRoot
+                    };
+                    _ = dialog.WithAppTheme().ShowAsync();
                 }
             }
         }
 
         [RelayCommand]
-        private void DeleteServer(ServerEntryItem server)
+        private async Task DeleteServerAsync(ServerEntryItem server)
         {
-            if (server != null)
+            if (server == null) return;
+
+            bool wasAuto = AppSession.Instance.IsAutoNodeSelect;
+            bool wasActiveNode = !wasAuto &&
+                                 string.Equals(NodesManager.Instance.SelectedNodeId, server.Id, StringComparison.Ordinal);
+            bool hadSub = !string.IsNullOrEmpty(server.SubscriptionId);
+
+            NodesManager.Instance.DeleteNode(server.Id);
+            AppSession.Instance.ClearHotSwitchTags();
+            if (hadSub) LoadSubscriptions();
+            LoadServersList();
+            SelectedServer = null;
+
+            if (CoreManager.Instance.IsRunning)
             {
-                NodesManager.Instance.DeleteNode(server.Id);
-                LoadServersList();
-                SelectedServer = null; // Clear selection
+                var remaining = NodesManager.Instance.GetNodesSnapshot();
+                if (remaining.Count == 0)
+                {
+                    await CoreManager.Instance.StopAsync();
+                }
+                else if (wasActiveNode)
+                {
+                    var nextNode = remaining.Find(n => n.Id == NodesManager.Instance.SelectedNodeId) ?? remaining[0];
+                    await CoreManager.Instance.SwitchToNodeAsync(nextNode, forceReload: true);
+                }
+                else if (wasAuto)
+                {
+                    var fallback = remaining.Find(n => n.Id == NodesManager.Instance.SelectedNodeId) ?? remaining[0];
+                    string cfg = await ConfigBuilder.BuildAsync(fallback);
+                    await CoreManager.Instance.StartAsync(cfg);
+                }
+            }
+            else if (wasActiveNode)
+            {
+                SyncActiveNodeIndicators();
             }
         }
 
@@ -455,11 +670,11 @@ namespace AnywhereWinUI.ViewModels
             if (server != null)
             {
                 server.IsFavorite = !server.IsFavorite;
-                var node = NodesManager.Instance.Nodes.Find(n => n.Id == server.Id);
-                if (node != null)
+                NodesManager.Instance.SetNodeFavorite(server.Id, server.IsFavorite);
+
+                if (SelectedGroupFilterId == FavoritesFilterId)
                 {
-                    node.IsFavorite = server.IsFavorite;
-                    NodesManager.Instance.Save();
+                    ApplyFilters();
                 }
             }
         }
@@ -481,35 +696,43 @@ namespace AnywhereWinUI.ViewModels
         /// </summary>
         public void ApplyNodeOrder(System.Collections.Generic.IList<string> orderedIds)
         {
-            var newNodesList = new System.Collections.Generic.List<PersistedNode>();
+            var existingSnapshot = NodesManager.Instance.GetNodesSnapshot();
+            var newNodesList = new System.Collections.Generic.List<PersistedNode>(existingSnapshot.Count);
 
             // 1. Add nodes in the explicit new order (visible items only)
             foreach (var id in orderedIds)
             {
-                var node = NodesManager.Instance.Nodes.Find(n => n.Id == id);
+                var node = existingSnapshot.Find(n => n.Id == id);
                 if (node != null) newNodesList.Add(node);
             }
 
             // 2. Append any nodes that were filtered out (not visible in the list)
-            foreach (var node in NodesManager.Instance.Nodes)
+            foreach (var node in existingSnapshot)
             {
                 if (!newNodesList.Exists(n => n.Id == node.Id)) newNodesList.Add(node);
             }
 
             // 3. Commit to NodesManager and persist to disk
-            NodesManager.Instance.Nodes.Clear();
-            NodesManager.Instance.Nodes.AddRange(newNodesList);
-            NodesManager.Instance.Save();
+            NodesManager.Instance.ReplaceAllNodes(newNodesList);
 
             // 4. Rebuild AllServers to reflect the new order in the UI
-            var newAllServers = new System.Collections.Generic.List<ServerEntryItem>();
-            foreach (var node in NodesManager.Instance.Nodes)
+            var newAllServers = new System.Collections.Generic.List<ServerEntryItem>(newNodesList.Count);
+            foreach (var node in newNodesList)
             {
                 var item = AllServers.FirstOrDefault(s => s.Id == node.Id);
                 if (item != null) newAllServers.Add(item);
             }
             AllServers.Clear();
             foreach (var item in newAllServers) AllServers.Add(item);
+
+            // Reset sort mode to Default (custom manual order) so subsequent pings/filters preserve user's drag order!
+            if (_sortMode != ServerSortMode.Default)
+            {
+                _sortMode = ServerSortMode.Default;
+                Helpers.LocalSettingsHelper.SetValue("SelectedServerSortMode", (int)ServerSortMode.Default);
+                OnPropertyChanged(nameof(SortMode));
+            }
+            ApplyFilters();
         }
         [RelayCommand]
         private async Task UpdateSubscriptionAsync(PersistedSubscription sub)
@@ -523,13 +746,64 @@ namespace AnywhereWinUI.ViewModels
         }
 
         [RelayCommand]
-        private void DeleteSubscription(PersistedSubscription sub)
+        private async Task RestoreExcludedNodesAsync(PersistedSubscription sub)
         {
             if (sub != null)
             {
-                NodesManager.Instance.DeleteSubscription(sub.Id);
+                await NodesManager.Instance.RestoreExcludedNodesAsync(sub.Id);
                 LoadSubscriptions();
                 LoadServersList();
+            }
+        }
+
+        [RelayCommand]
+        private async Task DeleteSubscriptionAsync(PersistedSubscription sub)
+        {
+            if (sub != null)
+            {
+                await DeleteSubscriptionAndSyncCoreAsync(sub.Id);
+                LoadSubscriptions();
+                LoadServersList();
+            }
+        }
+
+        public static async Task DeleteSubscriptionAndSyncCoreAsync(string subId)
+        {
+            if (string.IsNullOrEmpty(subId)) return;
+
+            var activeBefore = NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId);
+            bool wasAuto = AppSession.Instance.IsAutoNodeSelect;
+            bool wasActiveInSub = !wasAuto && activeBefore != null &&
+                                  string.Equals(activeBefore.SubscriptionId, subId, StringComparison.Ordinal);
+
+            NodesManager.Instance.DeleteSubscription(subId);
+            AppSession.Instance.ClearHotSwitchTags();
+
+            if (CoreManager.Instance.IsRunning)
+            {
+                var remaining = NodesManager.Instance.GetNodesSnapshot();
+                if (remaining.Count == 0)
+                {
+                    await CoreManager.Instance.StopAsync();
+                }
+                else if (wasActiveInSub)
+                {
+                    var nextNode = remaining.Find(n => n.Id == NodesManager.Instance.SelectedNodeId) ?? remaining[0];
+                    await CoreManager.Instance.SwitchToNodeAsync(nextNode, forceReload: true);
+                }
+                else if (wasAuto)
+                {
+                    var fallback = remaining.Find(n => n.Id == NodesManager.Instance.SelectedNodeId) ?? remaining[0];
+                    string cfg = await ConfigBuilder.BuildAsync(fallback);
+                    await CoreManager.Instance.StartAsync(cfg);
+                }
+            }
+            else if (wasActiveInSub)
+            {
+                var nextNode = NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId);
+                AppSession.Instance.SelectedNodeName = nextNode?.Name ?? string.Empty;
+                AppSession.Instance.SelectedNodeProtocol = nextNode?.Protocol ?? string.Empty;
+                AppSession.Instance.SelectedNodeHost = nextNode?.Host ?? string.Empty;
             }
         }
 
@@ -551,8 +825,7 @@ namespace AnywhereWinUI.ViewModels
                 var docNodes = NodesManager.Instance.ParseSubscriptionContent(trimmedWhole, string.Empty);
                 if (docNodes.Count > 0)
                 {
-                    NodesManager.Instance.Nodes.AddRange(docNodes);
-                    NodesManager.Instance.Save();
+                    NodesManager.Instance.AddNodes(docNodes);
                     LoadSubscriptions();
                     LoadServersList();
                     return (docNodes.Count, 0);
@@ -562,6 +835,7 @@ namespace AnywhereWinUI.ViewModels
             var lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
             int addedNodesCount = 0;
             int addedSubsCount = 0;
+            var pendingManualNodes = new System.Collections.Generic.List<PersistedNode>();
 
             foreach (var rawLine in lines)
             {
@@ -579,9 +853,9 @@ namespace AnywhereWinUI.ViewModels
                     }
                     NodesManager.Instance.AddSubscription(subName, line);
                     
-                    if (NodesManager.Instance.Subscriptions.Count > 0)
+                    var lastSubId = NodesManager.Instance.GetLastSubscriptionId();
+                    if (!string.IsNullOrEmpty(lastSubId))
                     {
-                        var lastSubId = NodesManager.Instance.Subscriptions.Last().Id;
                         string? err = await NodesManager.Instance.UpdateSubscriptionAsync(lastSubId);
                         if (err != null)
                         {
@@ -600,7 +874,7 @@ namespace AnywhereWinUI.ViewModels
                     var parsedNode = NodesManager.ParseShareUrl(line);
                     if (parsedNode != null)
                     {
-                        NodesManager.Instance.Nodes.Add(parsedNode);
+                        pendingManualNodes.Add(parsedNode);
                         addedNodesCount++;
                     }
                 }
@@ -612,14 +886,18 @@ namespace AnywhereWinUI.ViewModels
                 var b64Nodes = NodesManager.Instance.ParseSubscriptionContent(trimmedWhole, string.Empty);
                 if (b64Nodes.Count > 0)
                 {
-                    NodesManager.Instance.Nodes.AddRange(b64Nodes);
+                    pendingManualNodes.AddRange(b64Nodes);
                     addedNodesCount = b64Nodes.Count;
                 }
             }
 
+            if (pendingManualNodes.Count > 0)
+            {
+                NodesManager.Instance.AddNodes(pendingManualNodes);
+            }
+
             if (addedNodesCount > 0 || addedSubsCount > 0)
             {
-                NodesManager.Instance.Save();
                 LoadSubscriptions();
                 LoadServersList();
             }
@@ -632,9 +910,10 @@ namespace AnywhereWinUI.ViewModels
 
             NodesManager.Instance.AddSubscription(name, url);
             
-            if (NodesManager.Instance.Subscriptions.Count > 0)
+            var lastSubId = NodesManager.Instance.GetLastSubscriptionId();
+            if (!string.IsNullOrEmpty(lastSubId))
             {
-                await NodesManager.Instance.UpdateSubscriptionAsync(NodesManager.Instance.Subscriptions.Last().Id);
+                await NodesManager.Instance.UpdateSubscriptionAsync(lastSubId);
             }
             
             LoadSubscriptions();

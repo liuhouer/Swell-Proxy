@@ -11,7 +11,10 @@ namespace AnywhereWinUI.Services
     {
         private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
-        public static async System.Threading.Tasks.Task<string> BuildAsync(PersistedNode? selectedNode = null, bool forceSingbox = false)
+        public static async System.Threading.Tasks.Task<string> BuildAsync(
+            PersistedNode? selectedNode = null,
+            bool forceSingbox = false,
+            bool singleNodeOnly = false)
         {
             var session = AppSession.Instance;
             var routingMode = session.RoutingMode;
@@ -46,9 +49,10 @@ namespace AnywhereWinUI.Services
                 }
             }
 
+            var nodesSnapshot = NodesManager.Instance.GetNodesSnapshot();
             if (selectedNode == null)
             {
-                selectedNode = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                selectedNode = nodesSnapshot.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
                 // If still null, create a mock node from session
                 if (selectedNode == null)
                 {
@@ -72,7 +76,7 @@ namespace AnywhereWinUI.Services
                 if (ShoesConfigBuilder.TryBuild(selectedNode, session, shoesSecret, out var shoesYaml, out var fallbackReason))
                 {
                     session.ResetActiveCustomState();
-                    session.ClashApiSecret = shoesSecret;
+                    session.ClearHotSwitchTags();
                     session.ActiveCoreEngine = ShoesConfigBuilder.EngineShoes;
                     session.ActiveEngineFallbackReason = null;
                     return shoesYaml;
@@ -93,21 +97,25 @@ namespace AnywhereWinUI.Services
 
             if (CustomConfigService.IsCustomNode(selectedNode))
             {
+                session.ClearHotSwitchTags();
                 return await CustomConfigService.BuildRuntimeConfigAsync(selectedNode);
             }
 
             session.ResetActiveCustomState();
 
             var enableTun = session.EnableTunMode;
+            var intranet = Helpers.WindowsIntranetDetector.Detect();
 
-            // TUN 模式下探测物理出站网卡，用于 direct outbound 绑定，防止直连流量被 TUN 重新截获
+            // TUN 模式下始终探测真实物理出站网卡（同时为 IPv4 IP_UNICAST_IF 与 IPv6 IPV6_UNICAST_IF 绑定真实网卡，彻底杜绝 TUN 回环）
             string? outboundInterface = null;
-            if (enableTun)
+            if (enableTun && !session.EnableTailscale)
             {
                 var tunSvc = new TunService();
                 outboundInterface = tunSvc.DetectDefaultOutboundInterfaceName();
                 System.Diagnostics.Debug.WriteLine($"[ConfigBuilder] TUN 出站网卡: {outboundInterface ?? "(未探测到)"}");
             }
+
+            bool hasIntranetTunnelRoutes = intranet.DirectDomainSuffixes.Count > 0 || intranet.DirectIpCidrs.Count > 0;
 
             // 检测本地 sing-box 内核版本，用于按版本生成不同的配置节（兼容 1.13 / 1.14 / 1.15+）
             var coreVersionStr = CoreUpdateService.GetLocalSingboxVersionText();
@@ -115,17 +123,55 @@ namespace AnywhereWinUI.Services
             bool isSingbox114OrAbove = coreVersion == null || coreVersion >= new System.Version(1, 14, 0);
             bool isSingbox115OrAbove = coreVersion != null && coreVersion >= new System.Version(1, 15, 0);
 
-            // Per-session bearer secret for Clash / native API so local processes cannot control the core freely.
+            // Per-session bearer secret (synced into AppSession inside CoreManager.StartAsync after old core stops)
             var apiSecret = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-            session.ClashApiSecret = apiSecret;
 
             var outbounds = BuildOutbounds(
                 selectedNode,
+                nodesSnapshot,
+                session.IsAutoNodeSelect,
                 enableTun,
                 outboundInterface,
+                intranet,
+                hasIntranetTunnelRoutes,
                 isSingbox114OrAbove,
+                singleNodeOnly,
                 out var wireGuardEndpoints,
+                out var validOutboundTags,
+                out var hotSwitchTags,
                 actions.ToArray());
+
+            session.SetHotSwitchTags(hotSwitchTags);
+
+            var experimentalObj = new JsonObject
+            {
+                ["clash_api"] = new JsonObject
+                {
+                    ["external_controller"] = "127.0.0.1:9090",
+                    ["external_ui"] = "",
+                    ["external_ui_download_url"] = "",
+                    ["external_ui_download_detour"] = "direct",
+                    ["secret"] = apiSecret,
+                    ["default_mode"] = "rule"
+                }
+            };
+
+            // Only attach cache_file when FakeDNS is explicitly enabled!
+            // In sing-box, an enabled cache_file automatically runs LoadSelected("proxy") on startup
+            // and overrides selector's "default" outbound with stale cached selections from previous runs.
+            if (session.EnableFakeDns)
+            {
+                experimentalObj["cache_file"] = new JsonObject
+                {
+                    ["enabled"] = true,
+                    ["path"] = System.IO.Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "SwellProxy",
+                        "swell_fakeip.db"),
+                    ["store_fakeip"] = true,
+                    ["store_rdrc"] = false
+                };
+            }
 
             var config = new JsonObject
             {
@@ -134,28 +180,13 @@ namespace AnywhereWinUI.Services
                     ["level"] = "warn",
                     ["timestamp"] = true
                 },
-                ["dns"] = BuildDns(bypassChina, blockIPv6, routingMode, enableTun),
-                ["inbounds"] = await BuildInboundsAsync(enableTun, selectedNode, isSingbox115OrAbove),
+                ["dns"] = BuildDns(bypassChina, blockIPv6, routingMode, intranet, enableTun, outboundInterface),
+                ["inbounds"] = await BuildInboundsAsync(enableTun, selectedNode, nodesSnapshot, intranet, isSingbox115OrAbove, singleNodeOnly),
                 ["outbounds"] = outbounds,
-                ["route"] = BuildRoute(routingMode, bypassChina, blockAds, enableTun, outboundInterface, isSingbox114OrAbove),
-                ["experimental"] = new JsonObject
-                {
-                    ["clash_api"] = new JsonObject
-                    {
-                        ["external_controller"] = "127.0.0.1:9090",
-                        ["external_ui"] = "",
-                        ["external_ui_download_url"] = "",
-                        ["external_ui_download_detour"] = "direct",
-                        ["secret"] = apiSecret,
-                        ["default_mode"] = "rule"
-                    }
-                }
+                ["route"] = BuildRoute(routingMode, bypassChina, blockAds, intranet, validOutboundTags, enableTun, outboundInterface, isSingbox114OrAbove),
+                ["experimental"] = experimentalObj
             };
 
-            // sing-box >= 1.14.0：
-            // 1. 显式配置顶级 http_clients（配合 route.default_http_client），避免 1.15+ 因隐式默认 HTTP 客户端触发 FATAL
-            // 2. 注入原生 API 服务（监听 9091），同时保留 clash_api（9090）确保现有功能不受影响
-            // 注意：1.13.x 不识别顶级 "http_clients" 和 "services" 字段，必须做版本判断
             if (isSingbox114OrAbove)
             {
                 config["http_clients"] = new JsonArray
@@ -171,41 +202,11 @@ namespace AnywhereWinUI.Services
                         ["detour"] = "direct"
                     }
                 };
-
-                config["services"] = new JsonArray
-                {
-                    new JsonObject
-                    {
-                        ["type"] = "api",
-                        ["tag"] = "sing-box dashboard",
-                        ["listen"] = "127.0.0.1",
-                        ["listen_port"] = 9091,
-                        // 本机 loopback + 内置/官方 Dashboard：不设 secret。
-                        // 若写入与 clash_api 相同的随机 secret，浏览器打开 dashboard 时
-                        // 未填 Bearer 会直接报 "missing authorization"（官方 UI 需手动粘贴 secret，
-                        // 而本客户端并未把每次会话 secret 暴露给用户）。
-                        // clash_api（9090）仍保留 session secret，供应用内 API 客户端使用。
-                        ["secret"] = "",
-                        // 同时允许 http 和 https 两种协议的官方 Dashboard 域名
-                        // 避免浏览器因混合内容（HTTPS 页面 → HTTP 本地端口）而拒绝请求
-                        ["access_control_allow_origin"] = new JsonArray
-                        {
-                            (JsonNode)"http://sing-box-dashboard.sagernet.org",
-                            (JsonNode)"https://sing-box-dashboard.sagernet.org",
-                            (JsonNode)"http://dash.sing-box.app",
-                            (JsonNode)"https://dash.sing-box.app"
-                        },
-                        ["access_control_allow_private_network"] = true,
-                        // 启用内置 Dashboard：sing-box 自动下载并在 /dashboard/ 路径提供服务
-                        // 用户也可直接访问 http://127.0.0.1:9091/dashboard/ 完全绕过 CORS
-                        ["dashboard"] = true
-                    }
-                };
-                System.Diagnostics.Debug.WriteLine($"[ConfigBuilder] 检测到 sing-box {coreVersionStr}，已启用 http_clients 与原生 API（端口 9091），1.15 原生 TUN={isSingbox115OrAbove}");
+                System.Diagnostics.Debug.WriteLine($"[ConfigBuilder] 检测到 sing-box {coreVersionStr}，已启用 http_clients，1.15 原生 TUN={isSingbox115OrAbove}");
             }
             else
             {
-                System.Diagnostics.Debug.WriteLine($"[ConfigBuilder] 检测到 sing-box {coreVersionStr}（< 1.14.0），跳过 http_clients 与原生 API 注入");
+                System.Diagnostics.Debug.WriteLine($"[ConfigBuilder] 检测到 sing-box {coreVersionStr}（< 1.14.0），跳过 http_clients 注入");
             }
 
             // 汇总所有 endpoints（WireGuard 节点端点 + Tailscale 端点）
@@ -282,7 +283,13 @@ namespace AnywhereWinUI.Services
             return new JsonArray { ep };
         }
 
-        private static JsonObject BuildDns(bool bypassChina, bool blockIPv6, string routingMode, bool enableTun = false)
+        private static JsonObject BuildDns(
+            bool bypassChina,
+            bool blockIPv6,
+            string routingMode,
+            Helpers.WindowsIntranetDetector.IntranetDetectionResult intranet,
+            bool enableTun = false,
+            string? outboundInterface = null)
         {
             var session = AppSession.Instance;
             string proxyDns = !string.IsNullOrEmpty(session.ProxyDns) ? session.ProxyDns : "https://1.1.1.1/dns-query";
@@ -294,14 +301,21 @@ namespace AnywhereWinUI.Services
 
             var localDnsObj = new JsonObject { ["tag"] = "local-dns", ["domain_resolver"] = "bootstrap-dns" };
             ParseAndSetDnsServer(localDnsObj, directDns);
+            if (enableTun && !string.IsNullOrEmpty(outboundInterface))
+            {
+                localDnsObj["bind_interface"] = outboundInterface;
+            }
 
             JsonObject bootstrapDnsObj;
             if (enableTun)
             {
-                // In TUN mode, type: local uses OS resolver (svchost) which gets captured by TUN causing a loop.
-                // Using an IP directly with type: tcp allows strict_route to bypass the sing-box process socket
-                // and prevents UDP DNS blocking by ISPs.
-                bootstrapDnsObj = new JsonObject { ["tag"] = "bootstrap-dns", ["type"] = "tcp", ["server"] = "223.5.5.5" };
+                // Use UDP 223.5.5.5 bound directly to the physical NIC (and excluded in route_exclude_address):
+                // avoids ISP/router drops on outbound TCP port 53 while still preventing any TUN DNS loop.
+                bootstrapDnsObj = new JsonObject { ["tag"] = "bootstrap-dns", ["type"] = "udp", ["server"] = "223.5.5.5" };
+                if (!string.IsNullOrEmpty(outboundInterface))
+                {
+                    bootstrapDnsObj["bind_interface"] = outboundInterface;
+                }
             }
             else
             {
@@ -311,8 +325,34 @@ namespace AnywhereWinUI.Services
             var servers = new JsonArray { (JsonNode)proxyDnsObj, (JsonNode)localDnsObj, (JsonNode)bootstrapDnsObj };
             var rules = new JsonArray();
 
-            // TUN 模式下（非纯 IPv6，且未开启"允许 IPv6 DNS 解析"选项）拦截 AAAA 查询
-            // 防止代理节点 IPv6 兼容性差导致连接超时；用户可在设置中手动开启以支持纯 IPv6 域名
+            int intranetDnsIdx = 0;
+            string? singleTunnelNic = enableTun && intranet.TunnelInterfaceNames.Count == 1
+                ? intranet.TunnelInterfaceNames[0]
+                : null;
+            foreach (var kv in intranet.SplitDnsServerToDomains)
+            {
+                if (kv.Value.Count == 0) continue;
+                string tag = $"intranet-dns-{intranetDnsIdx++}";
+                var intranetDnsObj = new JsonObject
+                {
+                    ["tag"] = tag,
+                    ["type"] = "udp",
+                    ["server"] = kv.Key
+                };
+                if (!string.IsNullOrEmpty(singleTunnelNic))
+                {
+                    intranetDnsObj["bind_interface"] = singleTunnelNic;
+                }
+                servers.Add(intranetDnsObj);
+                var domArr = new JsonArray();
+                foreach (var d in kv.Value) domArr.Add((JsonNode)d);
+                rules.Add(new JsonObject
+                {
+                    ["domain_suffix"] = domArr,
+                    ["server"] = tag
+                });
+            }
+
             if (enableTun && strategy != "ipv6_only" && !session.AllowIPv6Dns)
             {
                 rules.Add(new JsonObject
@@ -334,6 +374,17 @@ namespace AnywhereWinUI.Services
             {
                 rules.Add(new JsonObject
                 {
+                    ["domain_suffix"] = new JsonArray
+                    {
+                        (JsonNode)"googleapis.cn",
+                        (JsonNode)"xn--ngstr-lra8j.com",
+                        (JsonNode)"play.googleapis.com"
+                    },
+                    ["server"] = "remote-dns"
+                });
+
+                rules.Add(new JsonObject
+                {
                     ["rule_set"] = new JsonArray { (JsonNode)"geosite-cn" },
                     ["server"] = "local-dns"
                 });
@@ -346,7 +397,8 @@ namespace AnywhereWinUI.Services
                     ["tag"] = "fakeip",
                     ["type"] = "fakeip",
                     ["inet4_range"] = "198.18.0.0/15",
-                    ["inet6_range"] = "fc00::/18"
+                    // RFC 5180 IPv6 benchmarking range (twin of 198.18.0.0/15) so fc00::/7 private rules never bypass FakeIP
+                    ["inet6_range"] = "2001:2::/48"
                 });
 
                 rules.Add(new JsonObject
@@ -364,7 +416,8 @@ namespace AnywhereWinUI.Services
                 ["strategy"] = strategy
             };
 
-            if (!session.EnableDnsCache)
+            // FakeDNS requires cache to map fake IPs back to domains
+            if (!session.EnableDnsCache && !session.EnableFakeDns)
             {
                 dnsConfig["disable_cache"] = true;
                 dnsConfig["disable_expire"] = true;
@@ -375,37 +428,58 @@ namespace AnywhereWinUI.Services
 
         private static void ParseAndSetDnsServer(JsonObject obj, string address)
         {
-            if (string.IsNullOrEmpty(address)) return;
+            if (string.IsNullOrWhiteSpace(address)) return;
+            address = address.Trim();
 
-            if (Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Scheme != "file")
+            if (address.Contains("://", StringComparison.Ordinal) &&
+                Uri.TryCreate(address, UriKind.Absolute, out var uri) &&
+                uri.Scheme != "file")
             {
-                string scheme = uri.Scheme.ToLower();
+                string scheme = uri.Scheme.ToLowerInvariant();
                 obj["type"] = scheme;
-                obj["server"] = uri.IdnHost;
-                
-                if (!uri.IsDefaultPort)
+                obj["server"] = CleanHost(uri.IdnHost);
+
+                if (!uri.IsDefaultPort && uri.Port > 0)
                 {
                     obj["server_port"] = uri.Port;
                 }
 
-                if (scheme == "https" || scheme == "h3")
+                if ((scheme == "https" || scheme == "h3") && !string.IsNullOrEmpty(uri.PathAndQuery) && uri.PathAndQuery != "/")
                 {
-                    // sing-box uses 'path' for the URL path
                     obj["path"] = uri.PathAndQuery;
+                }
+                return;
+            }
+
+            // Plain IPv4 / IPv6 / host[:port] without scheme -> UDP
+            obj["type"] = "udp";
+            if (System.Net.IPAddress.TryParse(CleanHost(address), out var directIp))
+            {
+                obj["server"] = directIp.ToString();
+                return;
+            }
+
+            if (NodeLinkParser.TrySplitHostPort(address, out var dnsHost, out var dnsPort))
+            {
+                obj["server"] = CleanHost(dnsHost);
+                if (dnsPort > 0)
+                {
+                    obj["server_port"] = dnsPort;
                 }
             }
             else
             {
-                // Legacy plain IP format, assume UDP
-                obj["type"] = "udp";
-                obj["server"] = address;
+                obj["server"] = CleanHost(address);
             }
         }
 
         private static async System.Threading.Tasks.Task<JsonArray> BuildInboundsAsync(
-            bool enableTun = false,
-            PersistedNode? selectedNode = null,
-            bool isSingbox115OrAbove = false)
+            bool enableTun,
+            PersistedNode? selectedNode,
+            List<PersistedNode> nodesSnapshot,
+            Helpers.WindowsIntranetDetector.IntranetDetectionResult intranet,
+            bool isSingbox115OrAbove = false,
+            bool singleNodeOnly = false)
         {
             var list = new JsonArray();
 
@@ -413,91 +487,209 @@ namespace AnywhereWinUI.Services
             {
                 var tunObj = new JsonObject
                 {
-                    ["type"]         = "tun",
-                    ["tag"]          = "tun-in",
-                    ["address"]      = new JsonArray { (JsonNode)"172.18.0.1/30", (JsonNode)"fdfe:dcba:9876::1/126" },
-                    ["auto_route"]   = true,
-                    // 关闭 strict_route 避免 WFP 拦截导致 WSAEACCES 报错（我们已经在 direct 出站绑定了物理网卡防止死循环）
-                    ["strict_route"] = false,
-                    ["mtu"]          = 9000
+                    ["type"]           = "tun",
+                    ["tag"]            = "tun-in",
+                    ["interface_name"] = TunService.DefaultTunInterfaceName,
+                    ["address"]        = new JsonArray { (JsonNode)"172.18.0.1/30", (JsonNode)"fdfe:dcba:9876::1/126" },
+                    ["auto_route"]     = true,
+                    ["strict_route"]   = false,
+                    // Standard 1500 Ethernet MTU prevents oversized TCP MSS (8960) & QUIC UDP frames from blackholing on PPPoE / IPLC VLESS links
+                    ["mtu"]            = 1500
                 };
 
-                // sing-box 1.15.0+ 的 sing-tun 默认使用全新内置高性能 TCP/IP 协议栈，stack 参数已废弃；
-                // 仅在 < 1.15.0 时写入 stack，使 1.15+ 自动启用新协议栈且无废弃警告。
                 if (!isSingbox115OrAbove)
                 {
                     tunObj["stack"] = NormalizeTunStack(AppSession.Instance.TunStack);
                 }
 
-                // 排除私有地址段和代理服务器地址，防止 LAN 流量和出站流量被 TUN 截获造成 CPU 飙升
-                var excludeAddresses = new JsonArray();
-                // RFC1918 私有地址段（LAN 流量不走 TUN，减少内核连接压力）
-                excludeAddresses.Add((JsonNode)"10.0.0.0/8");
-                excludeAddresses.Add((JsonNode)"172.16.0.0/12");
-                excludeAddresses.Add((JsonNode)"192.168.0.0/16");
-                excludeAddresses.Add((JsonNode)"100.64.0.0/10");
+                var excludeAddresses = new JsonArray
+                {
+                    (JsonNode)"10.0.0.0/8",
+                    (JsonNode)"172.16.0.0/12",
+                    (JsonNode)"192.168.0.0/16"
+                };
+                if (!AppSession.Instance.EnableTailscale)
+                {
+                    excludeAddresses.Add((JsonNode)"100.64.0.0/10");
+                }
                 excludeAddresses.Add((JsonNode)"169.254.0.0/16");
                 excludeAddresses.Add((JsonNode)"127.0.0.0/8");
                 excludeAddresses.Add((JsonNode)"224.0.0.0/4");
                 excludeAddresses.Add((JsonNode)"240.0.0.0/4");
                 excludeAddresses.Add((JsonNode)"fc00::/7");
                 excludeAddresses.Add((JsonNode)"fe80::/10");
-                // 常用 bootstrap DNS 服务器，防止 DNS 环路
                 excludeAddresses.Add((JsonNode)"223.5.5.5/32");
                 excludeAddresses.Add((JsonNode)"114.114.114.114/32");
                 excludeAddresses.Add((JsonNode)"8.8.8.8/32");
                 excludeAddresses.Add((JsonNode)"1.1.1.1/32");
+                excludeAddresses.Add((JsonNode)"2400:3200::1/128");
 
-                // 排除所有的代理服务器 IP，防止域名节点导致的无限环路
-                // 使用带超时保护的并行 DNS 解析，避免阻塞线程导致 TUN 模式启动失败
-                var dnsResolveTasks = new System.Collections.Generic.List<System.Threading.Tasks.Task>();
+                // Exclude ALL valid IPv4/IPv6 proxy server addresses & corporate VPN split-tunnel CIDRs/DNS so TUN never captures them
+                var resolvedCidrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var priorityDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var uniqueDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var excludeLock = new object();
 
-                foreach (var node in NodesManager.Instance.Nodes)
+                // Also exclude custom DirectDns IP if configured
+                string rawDirectDns = AppSession.Instance.DirectDns ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(rawDirectDns))
                 {
-                    var (nHost, _) = NodeLinkParser.SplitHostPort(node.Host);
-                    var cleanNHost = nHost.Trim('[', ']');
+                    string dnsHostCandidate = rawDirectDns.Contains("://", StringComparison.Ordinal) &&
+                                              Uri.TryCreate(rawDirectDns, UriKind.Absolute, out var dUri)
+                        ? CleanHost(dUri.IdnHost)
+                        : (NodeLinkParser.TrySplitHostPort(rawDirectDns, out var dh, out _) ? CleanHost(dh) : CleanHost(rawDirectDns));
+                    if (System.Net.IPAddress.TryParse(dnsHostCandidate, out var customDnsIp) && IsValidRoutableServerIp(customDnsIp))
+                    {
+                        resolvedCidrs.Add(customDnsIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                            ? $"{customDnsIp}/128"
+                            : $"{customDnsIp}/32");
+                    }
+                }
+
+                foreach (var intranetCidr in intranet.DirectIpCidrs)
+                {
+                    if (!string.IsNullOrWhiteSpace(intranetCidr) && !string.Equals(intranetCidr, "100.64.0.0/10", StringComparison.Ordinal))
+                    {
+                        resolvedCidrs.Add(intranetCidr);
+                    }
+                }
+                foreach (var splitDnsIp in intranet.SplitDnsServerToDomains.Keys)
+                {
+                    if (System.Net.IPAddress.TryParse(splitDnsIp, out var dnsIp) && IsValidRoutableServerIp(dnsIp))
+                    {
+                        string cidr = dnsIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                            ? $"{dnsIp}/128"
+                            : $"{dnsIp}/32";
+                        resolvedCidrs.Add(cidr);
+                    }
+                }
+
+                void CollectNodeHost(PersistedNode? n, bool highPriority)
+                {
+                    if (n == null || string.IsNullOrWhiteSpace(n.Host) || CustomConfigService.IsCustomNode(n) || IsInformationalPseudoNode(n))
+                        return;
+                    var (nHost, _) = NodeLinkParser.SplitHostPort(n.Host);
+                    var cleanNHost = CleanHost(nHost);
+                    if (string.IsNullOrWhiteSpace(cleanNHost)) return;
+
                     if (System.Net.IPAddress.TryParse(cleanNHost, out var ip))
                     {
-                        string cidr = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? $"{ip}/128" : $"{ip}/32";
-                        lock (excludeLock) { excludeAddresses.Add((JsonNode)cidr); }
-                    }
-                    else if (!string.IsNullOrEmpty(cleanNHost))
-                    {
-                        var capturedHost = cleanNHost;
-                        var task = System.Threading.Tasks.Task.Run(async () =>
+                        if (IsValidRoutableServerIp(ip))
                         {
+                            string cidr = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? $"{ip}/128" : $"{ip}/32";
+                            resolvedCidrs.Add(cidr);
+                        }
+                    }
+                    else if (highPriority)
+                    {
+                        priorityDomains.Add(cleanNHost);
+                    }
+                    else if (!priorityDomains.Contains(cleanNHost))
+                    {
+                        uniqueDomains.Add(cleanNHost);
+                    }
+                }
+
+                // Always prioritize the user's active node (and its proxy chain hop) with a dedicated 1.5s lookup
+                CollectNodeHost(selectedNode, highPriority: true);
+                if (selectedNode != null && !string.IsNullOrEmpty(selectedNode.ProxyChainId))
+                {
+                    CollectNodeHost(nodesSnapshot.Find(n => n.Id == selectedNode.ProxyChainId), highPriority: true);
+                }
+
+                if (!singleNodeOnly)
+                {
+                    foreach (var node in nodesSnapshot)
+                    {
+                        CollectNodeHost(node, highPriority: false);
+                    }
+                }
+
+                foreach (var pDomain in priorityDomains)
+                {
+                    try
+                    {
+                        using var pCts = new System.Threading.CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+                        var ips = await System.Net.Dns.GetHostAddressesAsync(pDomain, pCts.Token).ConfigureAwait(false);
+                        foreach (var resolvedIp in ips)
+                        {
+                            if (!IsValidRoutableServerIp(resolvedIp)) continue;
+                            string cidr = resolvedIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                                ? $"{resolvedIp}/128"
+                                : $"{resolvedIp}/32";
+                            resolvedCidrs.Add(cidr);
+                        }
+                    }
+                    catch { }
+                }
+
+                if (uniqueDomains.Count > 0)
+                {
+                    using var gate = new System.Threading.SemaphoreSlim(24, 24);
+                    using var overallCts = new System.Threading.CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+                    var dnsTasks = new List<System.Threading.Tasks.Task>(uniqueDomains.Count);
+
+                    foreach (var domain in uniqueDomains)
+                    {
+                        var capturedHost = domain;
+                        dnsTasks.Add(System.Threading.Tasks.Task.Run(async () =>
+                        {
+                            bool entered = false;
                             try
                             {
-                                using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-                                var ips = await System.Net.Dns.GetHostAddressesAsync(capturedHost, cts.Token).ConfigureAwait(false);
+                                await gate.WaitAsync(overallCts.Token).ConfigureAwait(false);
+                                entered = true;
+                                using var perHostCts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(overallCts.Token);
+                                perHostCts.CancelAfter(800);
+                                var ips = await System.Net.Dns.GetHostAddressesAsync(capturedHost, perHostCts.Token).ConfigureAwait(false);
                                 lock (excludeLock)
                                 {
                                     foreach (var resolvedIp in ips)
                                     {
-                                        string cidr = resolvedIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? $"{resolvedIp}/128" : $"{resolvedIp}/32";
-                                        excludeAddresses.Add((JsonNode)cidr);
+                                        if (!IsValidRoutableServerIp(resolvedIp)) continue;
+                                        string cidr = resolvedIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                                            ? $"{resolvedIp}/128"
+                                            : $"{resolvedIp}/32";
+                                        resolvedCidrs.Add(cidr);
                                     }
                                 }
                             }
-                            catch { /* DNS 解析失败或超时，跳过该节点，不影响 TUN 启动 */ }
-                        });
-                        dnsResolveTasks.Add(task);
+                            catch { /* Timeout or DNS error — safely skipped */ }
+                            finally
+                            {
+                                if (entered)
+                                {
+                                    try { gate.Release(); } catch { }
+                                }
+                            }
+                        }));
+                    }
+
+                    try
+                    {
+                        await System.Threading.Tasks.Task.WhenAll(dnsTasks)
+                            .WaitAsync(TimeSpan.FromMilliseconds(1500))
+                            .ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                        // Never crash TUN startup on slow DNS — snapshot whatever resolved within 1.5s!
+                        try { overallCts.Cancel(); } catch { }
                     }
                 }
 
-                // 最多等待 1.5 秒让所有 DNS 任务完成，超时后直接跳过剩余解析继续构建配置
-                if (dnsResolveTasks.Count > 0)
+                lock (excludeLock)
                 {
-                    await System.Threading.Tasks.Task.WhenAll(dnsResolveTasks)
-                        .WaitAsync(System.TimeSpan.FromMilliseconds(1500))
-                        .ConfigureAwait(false);
+                    foreach (var cidr in resolvedCidrs)
+                    {
+                        excludeAddresses.Add((JsonNode)cidr);
+                    }
                 }
+
                 tunObj["route_exclude_address"] = excludeAddresses;
                 list.Add(tunObj);
             }
 
-            // mixed 入站：SOCKS5 + HTTP 共用端口（用户可在设置中自定义）
             list.Add(new JsonObject
             {
                 ["type"]        = "mixed",
@@ -506,116 +698,334 @@ namespace AnywhereWinUI.Services
                 ["listen_port"] = AppSession.Instance.MixedPort
             });
 
-            return await System.Threading.Tasks.Task.FromResult(list);
+            return list;
+        }
+
+        private static bool IsValidRoutableServerIp(System.Net.IPAddress ip)
+        {
+            if (System.Net.IPAddress.IsLoopback(ip) ||
+                ip.Equals(System.Net.IPAddress.Any) ||
+                ip.Equals(System.Net.IPAddress.IPv6Any) ||
+                ip.Equals(System.Net.IPAddress.Broadcast) ||
+                ip.IsIPv6LinkLocal)
+            {
+                return false;
+            }
+
+            var bytes = ip.GetAddressBytes();
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && bytes.Length == 4)
+            {
+                // Never add FakeIP (198.18.0.0/15) or TUN subnet (172.18.0.0/30) to route_exclude_address
+                if (bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19))
+                    return false;
+                if (bytes[0] == 172 && bytes[1] == 18 && bytes[2] == 0 && bytes[3] <= 3)
+                    return false;
+            }
+            else if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && bytes.Length == 16)
+            {
+                // Never add FakeIPv6 (2001:2::/48) or ULA (fc00::/7) to route_exclude_address
+                if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x02 && bytes[4] == 0x00 && bytes[5] == 0x00)
+                    return false;
+                if ((bytes[0] & 0xFE) == 0xFC)
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsInformationalPseudoNode(PersistedNode node)
+        {
+            if (CustomConfigService.IsCustomNode(node)) return true;
+            if (!NodeLinkParser.TrySplitHostPort(node.Host, out var h, out var p) || string.IsNullOrWhiteSpace(h) || p <= 0)
+                return true;
+
+            string cleanH = CleanHost(h);
+            if (cleanH is "127.0.0.1" or "0.0.0.0" or "localhost" or "::1")
+                return true;
+
+            string name = node.Name ?? string.Empty;
+            if (name.Contains("剩余流量", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("套餐到期", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("到期时间", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("距离下次重置", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("官网", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        internal static string? GetXrayExclusiveIncompatibilityReason(PersistedNode? node)
+        {
+            if (node == null || CustomConfigService.IsCustomNode(node))
+                return null;
+
+            string net = (node.Network ?? string.Empty).Trim().ToLowerInvariant();
+            if (net is "xhttp" or "splithttp" or "kcp" or "mkcp")
+            {
+                return $"传输层协议 \"{node.Network}\"（Xray 专属扩展）";
+            }
+
+            string proto = (node.Protocol ?? string.Empty).Trim().ToLowerInvariant();
+            if (proto.Contains("vless") &&
+                !string.IsNullOrWhiteSpace(node.VlessEncryption) &&
+                !string.Equals(node.VlessEncryption.Trim(), "none", StringComparison.OrdinalIgnoreCase))
+            {
+                return "VLESS 传输加密（Xray 专属扩展）";
+            }
+
+            return null;
+        }
+
+        private static bool IsCompatibleSingboxSelectorNode(PersistedNode node)
+        {
+            if (IsInformationalPseudoNode(node) || IsWireGuardNode(node))
+                return false;
+
+            // Never preload "nowhere" or Xray-exclusive nodes into the shared selector: official sing-box 1.14+ exits
+            // if even a single unselected incompatible outbound exists in outbounds!
+            string proto = (node.Protocol ?? string.Empty).Trim().ToLowerInvariant();
+            if (proto == "nowhere")
+                return false;
+
+            if (GetXrayExclusiveIncompatibilityReason(node) != null)
+                return false;
+
+            string net = (node.Network ?? string.Empty).Trim().ToLowerInvariant();
+            if (net == "quic")
+                return false;
+
+            string sec = (node.Security ?? string.Empty).Trim().ToLowerInvariant();
+            if (sec == "reality" && string.IsNullOrWhiteSpace(node.PublicKey))
+                return false;
+
+            return true;
+        }
+
+        private static bool IsSafeHotSwitchCandidate(PersistedNode node, List<PersistedNode> nodesSnapshot)
+        {
+            if (!IsCompatibleSingboxSelectorNode(node))
+                return false;
+
+            if (!string.IsNullOrEmpty(node.ProxyChainId))
+            {
+                var chainNode = nodesSnapshot.Find(n => n.Id == node.ProxyChainId);
+                if (chainNode == null || !IsCompatibleSingboxSelectorNode(chainNode))
+                    return false;
+            }
+
+            return true;
         }
 
         private static JsonArray BuildOutbounds(
             PersistedNode selectedNode,
+            List<PersistedNode> nodesSnapshot,
+            bool isAutoSelect,
             bool enableTun,
             string? outboundInterface,
+            Helpers.WindowsIntranetDetector.IntranetDetectionResult intranet,
+            bool hasIntranetTunnelRoutes,
             bool isSingbox114OrAbove,
+            bool singleNodeOnly,
             out JsonArray wireGuardEndpoints,
+            out HashSet<string> validOutboundTags,
+            out HashSet<string> hotSwitchTags,
             params string[] appActions)
         {
             var list = new JsonArray();
-            wireGuardEndpoints = new JsonArray();
-            var addedTags = new HashSet<string>();
+            var wgEndpoints = new JsonArray();
+            wireGuardEndpoints = wgEndpoints;
+            var addedTags = new HashSet<string>(StringComparer.Ordinal);
+            var selectorTagSet = new HashSet<string>(StringComparer.Ordinal);
+            var selectorNodeIds = new List<string>();
+            var urlTestNodeIds = new List<string>();
+            validOutboundTags = addedTags;
+            hotSwitchTags = selectorTagSet;
 
-            // 1. Generate main proxy outbound (or endpoint for WireGuard)
-            var (host, port) = NodeLinkParser.SplitHostPort(selectedNode.Host);
-            if (port == 0) port = 443;
-            
-            var mainOutbounds = GenerateOutboundsForNode(selectedNode, host, port, "proxy", isSingbox114OrAbove, wireGuardEndpoints, addedTags);
-            foreach (var ob in mainOutbounds)
+            bool needsUrlTest = isAutoSelect;
+            foreach (var act in appActions)
             {
-                var tag = ob["tag"]?.ToString() ?? "";
-                if (addedTags.Add(tag))
-                {
-                    list.Add(ob);
-                }
-            }
-
-            bool needsUrlTest = false;
-
-            // 2. Check for extra nodes referenced in actions
-            foreach (var action in appActions)
-            {
-                if (action == "urltest")
+                if (act == "urltest")
                 {
                     needsUrlTest = true;
-                    continue;
+                    break;
+                }
+            }
+
+            string primaryTag = !string.IsNullOrWhiteSpace(selectedNode.Id) ? selectedNode.Id : "selected-node";
+
+            void EnsureNodeGenerated(PersistedNode node, string tag)
+            {
+                if (addedTags.Contains(tag)) return;
+                var (nHost, nPort) = NodeLinkParser.SplitHostPort(node.Host);
+                if (nPort == 0) nPort = 443;
+
+                var generated = GenerateOutboundsForNode(node, nodesSnapshot, nHost, nPort, tag, isSingbox114OrAbove, wgEndpoints, addedTags);
+                foreach (var ob in generated)
+                {
+                    // Bind non-detoured proxy outbounds directly to the physical NIC in TUN mode so even TTL=1s
+                    // or multi-CNAME dynamic GTM proxy server IPs never loop back into singbox-tun!
+                    if (enableTun && !string.IsNullOrEmpty(outboundInterface) && !ob.ContainsKey("detour"))
+                    {
+                        ob["bind_interface"] = outboundInterface;
+                    }
+
+                    var obTag = ob["tag"]?.ToString() ?? string.Empty;
+                    if (addedTags.Add(obTag))
+                    {
+                        list.Add(ob);
+                    }
+                }
+            }
+
+            // 1. Always ensure the selected fallback/active node is generated first
+            EnsureNodeGenerated(selectedNode, primaryTag);
+
+            // 2. Populate selector & urltest outbounds for <5ms zero-drop hot node switching
+            //    (skipped in singleNodeOnly self-healing mode if an unrelated subscription node caused sing-box init error)
+            const int MaxSelectorNodes = 400;
+            const int MaxUrlTestNodes = 120;
+
+            if (!singleNodeOnly)
+            {
+                // Pass A: Favorites first so urltest & selector always cover user's pinned nodes
+                foreach (var node in nodesSnapshot)
+                {
+                    if (selectorNodeIds.Count >= MaxSelectorNodes) break;
+                    if (!node.IsFavorite || !IsSafeHotSwitchCandidate(node, nodesSnapshot))
+                        continue;
+
+                    EnsureNodeGenerated(node, node.Id);
+                    if (selectorTagSet.Add(node.Id))
+                    {
+                        selectorNodeIds.Add(node.Id);
+                        if (urlTestNodeIds.Count < MaxUrlTestNodes)
+                            urlTestNodeIds.Add(node.Id);
+                    }
                 }
 
-                // Strip "node:" prefix if present to get the real node ID
-                string resolvedId = action.StartsWith("node:") ? action.Substring(5) : action;
+                // Pass B: Remaining safe nodes in user's list order
+                foreach (var node in nodesSnapshot)
+                {
+                    if (selectorNodeIds.Count >= MaxSelectorNodes) break;
+                    if (node.IsFavorite || !IsSafeHotSwitchCandidate(node, nodesSnapshot))
+                        continue;
 
+                    EnsureNodeGenerated(node, node.Id);
+                    if (selectorTagSet.Add(node.Id))
+                    {
+                        selectorNodeIds.Add(node.Id);
+                        if (urlTestNodeIds.Count < MaxUrlTestNodes)
+                            urlTestNodeIds.Add(node.Id);
+                    }
+                }
+            }
+
+            // Ensure primaryTag is always selectable in the main "proxy" selector (e.g. if WireGuard or standalone node)
+            if (selectorTagSet.Add(primaryTag))
+            {
+                selectorNodeIds.Insert(0, primaryTag);
+                if (!IsWireGuardNode(selectedNode) && urlTestNodeIds.Count == 0)
+                {
+                    urlTestNodeIds.Add(primaryTag);
+                }
+            }
+
+            // 3. Check for any extra nodes explicitly referenced in routing rules (e.g. WireGuard rule target)
+            foreach (var action in appActions)
+            {
+                if (action == "urltest") continue;
+
+                string resolvedId = action.StartsWith("node:") ? action.Substring(5) : action;
                 if (resolvedId != "proxy" && resolvedId != "direct" && resolvedId != "block" && resolvedId != "reject" && !addedTags.Contains(resolvedId))
                 {
-                    // Action is a Node ID
-                    var extraNode = NodesManager.Instance.Nodes.Find(n => n.Id == resolvedId);
-                    if (extraNode != null)
+                    var extraNode = nodesSnapshot.Find(n => n.Id == resolvedId);
+                    if (extraNode != null && !CustomConfigService.IsCustomNode(extraNode))
                     {
-                        var (exHost, exPort) = NodeLinkParser.SplitHostPort(extraNode.Host);
-                        if (exPort == 0) exPort = 443;
-                        
-                        var extraOutbounds = GenerateOutboundsForNode(extraNode, exHost, exPort, extraNode.Id, isSingbox114OrAbove, wireGuardEndpoints, addedTags);
-                        foreach (var ob in extraOutbounds)
-                        {
-                            var tag = ob["tag"]?.ToString() ?? "";
-                            if (addedTags.Add(tag))
-                            {
-                                list.Add(ob);
-                            }
-                        }
+                        EnsureNodeGenerated(extraNode, extraNode.Id);
                     }
                 }
             }
 
-            if (needsUrlTest)
+            // 4. ONLY build "urltest" outbound when explicitly needed (Auto Select mode or routing rule uses urltest)!
+            // NOTE: sing-box's URLTest.PostStart() unconditionally probes ALL child outbounds concurrently at t=0ms
+            // even when not selected, which otherwise floods DNS/NAT/TUN on startup in normal manual node mode!
+            if (needsUrlTest && urlTestNodeIds.Count > 0)
             {
                 var urlTestOutbounds = new JsonArray();
-                foreach (var node in NodesManager.Instance.Nodes)
-                {
-                    if (!addedTags.Contains(node.Id))
-                    {
-                        var (exHost, exPort) = NodeLinkParser.SplitHostPort(node.Host);
-                        if (exPort == 0) exPort = 443;
+                foreach (var id in urlTestNodeIds)
+                    urlTestOutbounds.Add((JsonNode)id);
 
-                        var extraOutbounds = GenerateOutboundsForNode(node, exHost, exPort, node.Id, isSingbox114OrAbove, wireGuardEndpoints, addedTags);
-                        foreach (var ob in extraOutbounds)
-                        {
-                            var tag = ob["tag"]?.ToString() ?? "";
-                            if (addedTags.Add(tag))
-                            {
-                                list.Add(ob);
-                            }
-                        }
-                    }
-                    urlTestOutbounds.Add((JsonNode)node.Id);
-                }
-
-                if (urlTestOutbounds.Count > 0)
+                addedTags.Add("urltest");
+                selectorTagSet.Add("urltest");
+                list.Add(new JsonObject
                 {
-                    list.Add(new JsonObject
-                    {
-                        ["type"] = "urltest",
-                        ["tag"] = "urltest",
-                        ["outbounds"] = urlTestOutbounds,
-                        ["url"] = "https://www.gstatic.com/generate_204",
-                        ["interval"] = "3m",
-                        ["tolerance"] = 50
-                    });
-                }
+                    ["type"] = "urltest",
+                    ["tag"] = "urltest",
+                    ["outbounds"] = urlTestOutbounds,
+                    ["url"] = "http://www.gstatic.com/generate_204",
+                    ["interval"] = "3m",
+                    ["tolerance"] = 50,
+                    ["idle_timeout"] = "30m",
+                    ["interrupt_exist_connections"] = true
+                });
             }
 
-            // Add direct outbound (legacy "block" outbound is migrated to route rule "action": "reject")
-            // TUN 模式下绑定物理网卡，防止 direct 流量被重新截获进 TUN 形成路由环路
+            // 5. Build top-level "proxy" selector outbound at index 0 (100% passive — zero background probes!)
+            var selectorOutbounds = new JsonArray();
+            if (addedTags.Contains("urltest"))
+            {
+                selectorOutbounds.Add((JsonNode)"urltest");
+            }
+            foreach (var id in selectorNodeIds)
+            {
+                selectorOutbounds.Add((JsonNode)id);
+            }
+
+            string defaultTarget = (isAutoSelect && addedTags.Contains("urltest"))
+                ? "urltest"
+                : primaryTag;
+
+            addedTags.Add("proxy");
+            list.Insert(0, new JsonObject
+            {
+                ["type"] = "selector",
+                ["tag"] = "proxy",
+                ["outbounds"] = selectorOutbounds,
+                ["default"] = defaultTarget,
+                ["interrupt_exist_connections"] = true
+            });
+
             var directOutbound = new JsonObject { ["type"] = "direct", ["tag"] = "direct" };
             if (enableTun && !string.IsNullOrEmpty(outboundInterface))
             {
                 directOutbound["bind_interface"] = outboundInterface;
             }
+            addedTags.Add("direct");
             list.Add(directOutbound);
+
+            if (hasIntranetTunnelRoutes)
+            {
+                // Dedicated direct outbound for corporate VPN / intranet split-tunnel CIDRs & domains
+                var intranetDirect = new JsonObject { ["type"] = "direct", ["tag"] = "intranet-direct" };
+                if (enableTun && intranet.TunnelInterfaceNames.Count == 1)
+                {
+                    intranetDirect["bind_interface"] = intranet.TunnelInterfaceNames[0];
+                }
+                addedTags.Add("intranet-direct");
+                list.Add(intranetDirect);
+            }
+
+            if (enableTun && !string.IsNullOrEmpty(outboundInterface))
+            {
+                foreach (var wgNode in wgEndpoints)
+                {
+                    if (wgNode is JsonObject wgObj && !wgObj.ContainsKey("detour"))
+                    {
+                        wgObj["bind_interface"] = outboundInterface;
+                    }
+                }
+            }
 
             return list;
         }
@@ -669,6 +1079,7 @@ namespace AnywhereWinUI.Services
 
         private static List<JsonObject> GenerateOutboundsForNode(
             PersistedNode node,
+            List<PersistedNode> nodesSnapshot,
             string host,
             int port,
             string baseTag,
@@ -678,11 +1089,10 @@ namespace AnywhereWinUI.Services
         {
             var list = new List<JsonObject>();
 
-            // 查找前置级联代理节点
             PersistedNode? chainNode = null;
             if (!string.IsNullOrEmpty(node.ProxyChainId))
             {
-                chainNode = NodesManager.Instance.Nodes.Find(n => n.Id == node.ProxyChainId);
+                chainNode = nodesSnapshot.Find(n => n.Id == node.ProxyChainId);
             }
 
             // WireGuard 出站在 sing-box 1.13+ 已彻底移除，统一迁移至顶级 endpoints
@@ -778,7 +1188,33 @@ namespace AnywhereWinUI.Services
                 else
                 {
                     var chainOutbound = BuildSingleOutbound(chainNode, chainHost, chainPort, chainTag, isSingbox114OrAbove);
-                    list.Add(chainOutbound);
+                    if (chainNode.IsShadowTls)
+                    {
+                        string chainStlsTag = $"{chainTag}-shadow-tls-out";
+                        chainOutbound["detour"] = chainStlsTag;
+                        chainOutbound.Remove("server");
+                        chainOutbound.Remove("server_port");
+                        list.Add(chainOutbound);
+                        list.Add(new JsonObject
+                        {
+                            ["type"] = "shadowtls",
+                            ["tag"] = chainStlsTag,
+                            ["server"] = FormatHost(chainHost),
+                            ["server_port"] = chainPort,
+                            ["version"] = chainNode.ShadowTlsVersion > 0 ? chainNode.ShadowTlsVersion : 3,
+                            ["password"] = chainNode.ShadowTlsPassword ?? "",
+                            ["tls"] = new JsonObject
+                            {
+                                ["enabled"] = true,
+                                ["server_name"] = !string.IsNullOrEmpty(chainNode.Sni) ? chainNode.Sni : chainHost,
+                                ["insecure"] = chainNode.AllowInsecure
+                            }
+                        });
+                    }
+                    else
+                    {
+                        list.Add(chainOutbound);
+                    }
                 }
             }
 
@@ -795,26 +1231,37 @@ namespace AnywhereWinUI.Services
                 ["server_port"] = port
             };
 
-            string protoLower = node.Protocol.ToLowerInvariant();
+            string protoLower = (node.Protocol ?? string.Empty).Trim().ToLowerInvariant();
             
             // Common values
-            string uuidVal = !string.IsNullOrEmpty(node.Uuid) ? node.Uuid : "de000000-0000-0000-0000-000000000000";
+            string uuidVal = !string.IsNullOrWhiteSpace(node.Uuid) ? node.Uuid.Trim() : "de000000-0000-4000-8000-000000000000";
             string passwordVal = !string.IsNullOrEmpty(node.Password) ? node.Password : "anywhere-password";
-            string securityVal = !string.IsNullOrEmpty(node.Security) ? node.Security.ToLower() : "none";
-            string networkVal = !string.IsNullOrEmpty(node.Network) ? node.Network.ToLower() : "tcp";
-            string pathVal = !string.IsNullOrEmpty(node.Path) ? node.Path : "";
-            string wsHostVal = !string.IsNullOrEmpty(node.WsHost) ? node.WsHost : "";
-            string sniVal = !string.IsNullOrEmpty(node.Sni) ? node.Sni : host;
-            string fingerprintVal = !string.IsNullOrEmpty(node.Fingerprint) ? node.Fingerprint.ToLower() : "none";
+            string securityVal = !string.IsNullOrWhiteSpace(node.Security) ? node.Security.Trim().ToLowerInvariant() : "none";
+            string networkVal = !string.IsNullOrWhiteSpace(node.Network) ? node.Network.Trim().ToLowerInvariant() : "tcp";
+            string pathVal = !string.IsNullOrEmpty(node.Path) ? node.Path.Trim() : "";
+            string wsHostVal = !string.IsNullOrWhiteSpace(node.WsHost) ? node.WsHost.Trim() : "";
+            string sniVal = !string.IsNullOrWhiteSpace(node.Sni) ? node.Sni.Trim() : CleanHost(host);
+            string fingerprintVal = !string.IsNullOrWhiteSpace(node.Fingerprint) ? node.Fingerprint.Trim().ToLowerInvariant() : "none";
             bool allowInsecureVal = node.AllowInsecure;
 
             if (protoLower.Contains("vless"))
             {
                 proxyOutbound["type"] = "vless";
                 proxyOutbound["uuid"] = uuidVal;
-                if (!string.IsNullOrEmpty(node.Flow))
+                proxyOutbound["packet_encoding"] = "xudp";
+
+                // Normalize Xray flow: sing-box only accepts "xtls-rprx-vision", and only over TCP + TLS/Reality.
+                // NOTE: Do NOT emit "encryption" on sing-box vless outbounds — official sing-box 1.14+ rejects it as an unknown field!
+                string flowVal = !string.IsNullOrWhiteSpace(node.Flow) ? node.Flow.Trim() : string.Empty;
+                if (string.Equals(flowVal, "xtls-rprx-vision-udp443", StringComparison.OrdinalIgnoreCase))
                 {
-                    proxyOutbound["flow"] = node.Flow;
+                    flowVal = "xtls-rprx-vision";
+                }
+                if (!string.IsNullOrEmpty(flowVal) &&
+                    networkVal == "tcp" &&
+                    (securityVal == "tls" || securityVal == "reality"))
+                {
+                    proxyOutbound["flow"] = flowVal;
                 }
 
                 if (securityVal == "tls" || securityVal == "reality")
@@ -827,9 +1274,16 @@ namespace AnywhereWinUI.Services
                         tlsObj["reality"] = new JsonObject
                         {
                             ["enabled"] = true,
-                            ["public_key"] = !string.IsNullOrEmpty(node.PublicKey) ? node.PublicKey : "",
-                            ["short_id"] = !string.IsNullOrEmpty(node.ShortId) ? node.ShortId : ""
+                            ["public_key"] = !string.IsNullOrWhiteSpace(node.PublicKey) ? node.PublicKey.Trim() : "",
+                            ["short_id"] = !string.IsNullOrWhiteSpace(node.ShortId) ? node.ShortId.Trim() : ""
                         };
+
+                        // sing-box requires uTLS on every Reality client ("uTLS is required by reality client");
+                        // default to "chrome" when a subscription omits fp=.
+                        if (string.IsNullOrEmpty(fingerprintVal) || fingerprintVal == "none")
+                        {
+                            fingerprintVal = "chrome";
+                        }
                     }
                     else
                     {
@@ -837,7 +1291,7 @@ namespace AnywhereWinUI.Services
                         tlsObj["insecure"] = allowInsecureVal;
                     }
 
-                    if (fingerprintVal != "none")
+                    if (!string.IsNullOrEmpty(fingerprintVal) && fingerprintVal != "none")
                     {
                         tlsObj["utls"] = new JsonObject
                         {
@@ -860,7 +1314,7 @@ namespace AnywhereWinUI.Services
                 proxyOutbound["security"] = !string.IsNullOrEmpty(node.Encryption) ? node.Encryption : "auto";
                 proxyOutbound["alter_id"] = node.AlterId;
 
-                if (securityVal == "tls")
+                if (securityVal == "tls" || protoLower == "https")
                 {
                     var tlsObj = new JsonObject
                     {
@@ -924,11 +1378,15 @@ namespace AnywhereWinUI.Services
                         tlsObj["reality"] = new JsonObject
                         {
                             ["enabled"] = true,
-                            ["public_key"] = !string.IsNullOrEmpty(node.PublicKey) ? node.PublicKey : "",
-                            ["short_id"] = !string.IsNullOrEmpty(node.ShortId) ? node.ShortId : ""
+                            ["public_key"] = !string.IsNullOrWhiteSpace(node.PublicKey) ? node.PublicKey.Trim() : "",
+                            ["short_id"] = !string.IsNullOrWhiteSpace(node.ShortId) ? node.ShortId.Trim() : ""
                         };
+                        if (string.IsNullOrEmpty(fingerprintVal) || fingerprintVal == "none")
+                        {
+                            fingerprintVal = "chrome";
+                        }
                     }
-                    if (fingerprintVal != "none")
+                    if (!string.IsNullOrEmpty(fingerprintVal) && fingerprintVal != "none")
                     {
                         tlsObj["utls"] = new JsonObject
                         {
@@ -1018,7 +1476,7 @@ namespace AnywhereWinUI.Services
                 if (!string.IsNullOrEmpty(node.Password))
                     proxyOutbound["password"] = node.Password;
 
-                if (securityVal == "tls")
+                if (securityVal == "tls" || protoLower == "https")
                 {
                     var tlsObj = new JsonObject
                     {
@@ -1130,6 +1588,7 @@ namespace AnywhereWinUI.Services
                 proxyOutbound["tls"] = new JsonObject
                 {
                     ["enabled"] = true,
+                    ["server_name"] = sniVal,
                     ["insecure"] = allowInsecureVal
                 };
             }
@@ -1167,6 +1626,44 @@ namespace AnywhereWinUI.Services
             }
         }
 
+        private static string ExtractWsEarlyData(string rawPath, out int maxEarlyData)
+        {
+            maxEarlyData = 0;
+            if (string.IsNullOrEmpty(rawPath)) return string.Empty;
+
+            int qIdx = rawPath.IndexOf('?');
+            if (qIdx < 0) return rawPath;
+
+            string basePath = qIdx == 0 ? "/" : rawPath.Substring(0, qIdx);
+            string query = rawPath.Substring(qIdx + 1);
+            var keptParams = new List<string>();
+
+            foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eqIdx = part.IndexOf('=');
+                if (eqIdx > 0)
+                {
+                    string k = part.Substring(0, eqIdx);
+                    string v = part.Substring(eqIdx + 1);
+                    if (string.Equals(k, "ed", StringComparison.OrdinalIgnoreCase) &&
+                        int.TryParse(v, out int parsedEd) &&
+                        parsedEd > 0)
+                    {
+                        maxEarlyData = parsedEd;
+                        continue;
+                    }
+                }
+                keptParams.Add(part);
+            }
+
+            if (maxEarlyData <= 0)
+                return rawPath;
+
+            return keptParams.Count > 0
+                ? $"{basePath}?{string.Join("&", keptParams)}"
+                : basePath;
+        }
+
         private static void ApplyTransportToOutbound(JsonObject proxyOutbound, string networkVal, string pathVal, string wsHostVal)
         {
             if (networkVal == "ws")
@@ -1175,10 +1672,16 @@ namespace AnywhereWinUI.Services
                 {
                     ["type"] = "ws"
                 };
-                if (!string.IsNullOrEmpty(pathVal))
-                    transportObj["path"] = pathVal;
+                string cleanWsPath = ExtractWsEarlyData(pathVal, out int maxEarlyData);
+                if (!string.IsNullOrEmpty(cleanWsPath))
+                    transportObj["path"] = cleanWsPath;
                 if (!string.IsNullOrEmpty(wsHostVal))
                     transportObj["headers"] = new JsonObject { ["Host"] = wsHostVal };
+                if (maxEarlyData > 0)
+                {
+                    transportObj["max_early_data"] = maxEarlyData;
+                    transportObj["early_data_header_name"] = "Sec-WebSocket-Protocol";
+                }
                 proxyOutbound["transport"] = transportObj;
             }
             else if (networkVal == "httpupgrade")
@@ -1200,15 +1703,14 @@ namespace AnywhereWinUI.Services
                     ["type"] = "grpc"
                 };
                 if (!string.IsNullOrEmpty(pathVal))
-                    transportObj["service_name"] = pathVal;
+                    transportObj["service_name"] = pathVal.TrimStart('/');
                 proxyOutbound["transport"] = transportObj;
             }
-            else if (networkVal == "xhttp" || networkVal == "h2")
+            else if (networkVal == "h2" || networkVal == "http")
             {
-                // sing-box uses "http" as the V2Ray HTTP/2 transport type
                 var transportObj = new JsonObject
                 {
-                    ["type"] = networkVal == "h2" ? "http" : networkVal
+                    ["type"] = "http"
                 };
                 if (!string.IsNullOrEmpty(pathVal))
                 {
@@ -1241,36 +1743,78 @@ namespace AnywhereWinUI.Services
             string routingMode,
             bool bypassChina,
             bool blockAds,
+            Helpers.WindowsIntranetDetector.IntranetDetectionResult intranet,
+            HashSet<string> validOutboundTags,
             bool enableTun = false,
             string? outboundInterface = null,
             bool isSingbox114OrAbove = false)
         {
             var rules = new JsonArray
             {
-                // Explicitly hijack port 53 to internal DNS for TUN mode
                 new JsonObject
                 {
                     ["port"] = new JsonArray { (JsonNode)53 },
                     ["action"] = "hijack-dns"
                 },
-                // Hijack DNS protocol
                 new JsonObject
                 {
                     ["protocol"] = "dns",
                     ["action"] = "hijack-dns"
                 },
-                // Sniff domain names
                 new JsonObject
                 {
                     ["action"] = "sniff"
                 },
-                // Private IP directly
                 new JsonObject
                 {
                     ["ip_is_private"] = true,
                     ["outbound"] = "direct"
                 }
             };
+
+            if (AppSession.Instance.EnableTailscale)
+            {
+                rules.Add(new JsonObject
+                {
+                    ["domain_suffix"] = new JsonArray { (JsonNode)"ts.net" },
+                    ["outbound"] = "tailscale-ep"
+                });
+                rules.Add(new JsonObject
+                {
+                    ["ip_cidr"] = new JsonArray { (JsonNode)"100.64.0.0/10" },
+                    ["outbound"] = "tailscale-ep"
+                });
+            }
+
+            string intranetTarget = validOutboundTags.Contains("intranet-direct") ? "intranet-direct" : "direct";
+            if (intranet.DirectDomainSuffixes.Count > 0)
+            {
+                var domArr = new JsonArray();
+                foreach (var d in intranet.DirectDomainSuffixes) domArr.Add((JsonNode)d);
+                rules.Add(new JsonObject
+                {
+                    ["domain_suffix"] = domArr,
+                    ["outbound"] = intranetTarget
+                });
+            }
+            if (intranet.DirectIpCidrs.Count > 0)
+            {
+                var cidrArr = new JsonArray();
+                foreach (var c in intranet.DirectIpCidrs) cidrArr.Add((JsonNode)c);
+                rules.Add(new JsonObject
+                {
+                    ["ip_cidr"] = cidrArr,
+                    ["outbound"] = intranetTarget
+                });
+            }
+
+            string resolverStrategy = !string.IsNullOrEmpty(AppSession.Instance.DnsStrategy)
+                ? AppSession.Instance.DnsStrategy
+                : "prefer_ipv4";
+
+            JsonNode MakeDefaultDomainResolver() => isSingbox114OrAbove
+                ? new JsonObject { ["server"] = "local-dns", ["strategy"] = resolverStrategy }
+                : (JsonNode)"local-dns";
 
             var ruleSets = new JsonArray();
 
@@ -1283,7 +1827,7 @@ namespace AnywhereWinUI.Services
                     ["final"] = "proxy",
                     ["auto_detect_interface"] = true,
                     ["find_process"] = true,
-                    ["default_domain_resolver"] = "local-dns"
+                    ["default_domain_resolver"] = MakeDefaultDomainResolver()
                 };
                 if (isSingbox114OrAbove)
                     globalRoute["default_http_client"] = "default-http";
@@ -1301,7 +1845,7 @@ namespace AnywhereWinUI.Services
                     ["final"] = "direct",
                     ["auto_detect_interface"] = true,
                     ["find_process"] = true,
-                    ["default_domain_resolver"] = "local-dns"
+                    ["default_domain_resolver"] = MakeDefaultDomainResolver()
                 };
                 if (isSingbox114OrAbove)
                     directRoute["default_http_client"] = "direct-http";
@@ -1352,9 +1896,14 @@ namespace AnywhereWinUI.Services
                 });
             }
 
-            // Helper: resolve "node:xxx" action tag -> real outbound tag
-            static string ResolveOutbound(string action)
-                => action.StartsWith("node:") ? action.Substring(5) : action;
+            string ResolveOutbound(string action)
+            {
+                string raw = action.StartsWith("node:", StringComparison.Ordinal) ? action.Substring(5) : action;
+                if (raw == "proxy" || raw == "direct" || raw == "block" || raw == "reject")
+                    return raw;
+                // Fall back to "proxy" if referenced node was deleted or urltest ended up empty
+                return validOutboundTags.Contains(raw) ? raw : "proxy";
+            }
 
             // ── Custom user-defined rules & App rules (Injected only if Advanced Routing is enabled) ──
             if (AppSession.Instance.EnableAdvancedRouting)
@@ -1383,6 +1932,18 @@ namespace AnywhereWinUI.Services
 
             if (bypassChina)
             {
+                // Prevent Google Play download domains (googleapis.cn) from being sent direct by geosite-cn.
+                rules.Add(new JsonObject
+                {
+                    ["domain_suffix"] = new JsonArray
+                    {
+                        (JsonNode)"googleapis.cn",
+                        (JsonNode)"xn--ngstr-lra8j.com",
+                        (JsonNode)"play.googleapis.com"
+                    },
+                    ["outbound"] = "proxy"
+                });
+
                 rules.Add(new JsonObject
                 {
                     ["rule_set"] = new JsonArray { (JsonNode)"geosite-cn", (JsonNode)"geoip-cn" },
@@ -1397,7 +1958,7 @@ namespace AnywhereWinUI.Services
                 ["final"] = "proxy",
                 ["auto_detect_interface"] = true,
                 ["find_process"] = true,
-                ["default_domain_resolver"] = "local-dns"
+                ["default_domain_resolver"] = MakeDefaultDomainResolver()
             };
             if (isSingbox114OrAbove)
                 smartRoute["default_http_client"] = "default-http";
@@ -1434,8 +1995,7 @@ namespace AnywhereWinUI.Services
             var processPaths = new List<string>();
             var remoteRuleSetUrls = new List<string>();
 
-            var entries = routingRule.Match
-                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var entries = SplitRuleEntriesPreservingBraces(routingRule.Match);
 
             foreach (var rawEntry in entries)
             {
@@ -1555,6 +2115,13 @@ namespace AnywhereWinUI.Services
 
             void AddRuleSetRule(string tag, string ruleOutbound)
             {
+                string srsPath = System.IO.Path.Combine(ruleSetDir, $"{tag}.srs");
+                if (!System.IO.File.Exists(srsPath))
+                {
+                    System.Diagnostics.Debug.WriteLine($"[ConfigBuilder] Skipping missing local rule-set: {srsPath}");
+                    return;
+                }
+
                 var ruleObj = new JsonObject
                 {
                     ["rule_set"] = new JsonArray { (JsonNode)tag }
@@ -1569,7 +2136,7 @@ namespace AnywhereWinUI.Services
                         ["type"] = "local",
                         ["tag"] = tag,
                         ["format"] = "binary",
-                        ["path"] = System.IO.Path.Combine(ruleSetDir, $"{tag}.srs")
+                        ["path"] = srsPath
                     });
                 }
             }
@@ -1622,6 +2189,38 @@ namespace AnywhereWinUI.Services
                 ApplyRuleTarget(ruleObj, ruleOutbound);
                 rules.Add(ruleObj);
             }
+        }
+
+        private static List<string> SplitRuleEntriesPreservingBraces(string match)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrWhiteSpace(match)) return result;
+
+            int braceDepth = 0;
+            int segStart = 0;
+            for (int i = 0; i < match.Length; i++)
+            {
+                char c = match[i];
+                if (c == '\\' && i + 1 < match.Length)
+                {
+                    i++; // skip escaped char
+                    continue;
+                }
+                if (c == '{') braceDepth++;
+                else if (c == '}' && braceDepth > 0) braceDepth--;
+                else if (c == ',' && braceDepth == 0)
+                {
+                    var piece = match.Substring(segStart, i - segStart).Trim();
+                    if (piece.Length > 0) result.Add(piece);
+                    segStart = i + 1;
+                }
+            }
+            if (segStart < match.Length)
+            {
+                var tail = match.Substring(segStart).Trim();
+                if (tail.Length > 0) result.Add(tail);
+            }
+            return result;
         }
 
         private static bool TryRegexPrefix(string entry, out string value)

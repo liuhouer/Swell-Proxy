@@ -1,4 +1,4 @@
-using AnywhereWinUI.Helpers;
+﻿using AnywhereWinUI.Helpers;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -52,7 +52,7 @@ namespace AnywhereWinUI.Views
 
         public string HostPortDisplay => IsCustom
             ? (string.IsNullOrWhiteSpace(Host) ? "sing-box JSON" : Host)
-            : $"{Host}:{Port}";
+            : NodeLinkParser.FormatHostPortPublic(Host, Port);
 
         public override string ToString()
         {
@@ -140,35 +140,15 @@ namespace AnywhereWinUI.Views
                     _isFavorite = value;
                     OnPropertyChanged();
                 }
+                FavoriteVisibility = value ? Visibility.Visible : Visibility.Collapsed;
             }
         }
 
         public string DisplayProtocol => Protocol.ToUpper();
 
-        // Pre-allocated brushes keyed by protocol name — avoids hex parsing + new SolidColorBrush
-        // on every binding refresh of the server list.
-        private static readonly System.Collections.Generic.Dictionary<string, SolidColorBrush> _protocolBrushes =
-            new(System.StringComparer.OrdinalIgnoreCase)
-            {
-                ["VLESS"]       = new SolidColorBrush(ColorHelper.FromArgb(255,  52, 211, 153)),
-                ["VMESS"]       = new SolidColorBrush(ColorHelper.FromArgb(255, 167, 139, 250)),
-                ["SHADOWSOCKS"] = new SolidColorBrush(ColorHelper.FromArgb(255,  96, 165, 250)),
-                ["TROJAN"]      = new SolidColorBrush(ColorHelper.FromArgb(255, 248, 113, 113)),
-                ["HYSTERIA 2"]  = new SolidColorBrush(ColorHelper.FromArgb(255, 251, 146,  60)),
-                ["HYSTERIA"]    = new SolidColorBrush(ColorHelper.FromArgb(255, 251, 146,  60)),
-                ["TUIC"]        = new SolidColorBrush(ColorHelper.FromArgb(255,   6, 182, 212)),
-                ["NAIVEPROXY"]  = new SolidColorBrush(ColorHelper.FromArgb(255, 236,  72, 153)),
-                ["NAIVE"]       = new SolidColorBrush(ColorHelper.FromArgb(255, 236,  72, 153)),
-                ["SOCKS"]       = new SolidColorBrush(ColorHelper.FromArgb(255, 100, 116, 139)),
-                ["ANYTLS"]      = new SolidColorBrush(ColorHelper.FromArgb(255, 234, 179,   8)),
-                ["SNELL"]       = new SolidColorBrush(ColorHelper.FromArgb(255, 192, 132, 252)),
-                ["CUSTOM"]      = new SolidColorBrush(ColorHelper.FromArgb(255,  34, 211, 238)),
-            };
-        private static readonly SolidColorBrush _protocolBrushFallback =
-            new SolidColorBrush(ColorHelper.FromArgb(255, 148, 168, 160));
+        public Brush ProtocolBrush => ProtocolColorStore.GetBrush(Protocol);
 
-        public Brush ProtocolBrush =>
-            _protocolBrushes.TryGetValue(Protocol, out var b) ? b : _protocolBrushFallback;
+        public void NotifyProtocolColorChanged() => OnPropertyChanged(nameof(ProtocolBrush));
     }
 
     public sealed partial class ServersPage : Page
@@ -185,6 +165,7 @@ namespace AnywhereWinUI.Views
         private bool _isIpMasked = true;
 
         private CancellationTokenSource? _aiCheckCts;
+        private Microsoft.UI.Dispatching.DispatcherQueueTimer? _searchDebounceTimer;
         private readonly LatencyProbeService _latencyProbeService = new();
 
         // QR share card state
@@ -199,10 +180,15 @@ namespace AnywhereWinUI.Views
         private int _trafficTickCount = 0;
         private bool _isTopSheetOpen = false;
         private bool _isLatencyProbing = false;
+        private bool _pendingAiAndIpCheckOnShow = false;
+
+        private static readonly SolidColorBrush _topSheetWarnBrush = new(Color.FromArgb(255, 251, 146, 60));
+        private static readonly SolidColorBrush _topSheetErrorBrush = new(Color.FromArgb(255, 248, 113, 113));
+        private static readonly SolidColorBrush _topSheetTimeoutBrush = new(Colors.Gray);
 
         public ServersPage()
         {
-            NavigationCacheMode = NavigationCacheMode.Enabled;
+            NavigationCacheMode = NavigationCacheMode.Required;
 
             ViewModel = App.Current.Services.GetRequiredService<ServersViewModel>();
             this.DataContext = ViewModel;
@@ -222,16 +208,57 @@ namespace AnywhereWinUI.Views
                 ServersListView.SelectedItem = initialNode;
             }
 
-            // Keep subscriptions for page lifetime (NavigationCache reuses this instance;
-            // Unloaded can fire when detaching from the visual tree and must not tear them down).
+            // Keep subscriptions for page lifetime (NavigationCacheMode.Required reuses this single instance)
             CoreManager.Instance.RunningChanged += CoreManager_RunningChanged;
             CoreManager.Instance.TrafficUpdated += CoreManager_TrafficUpdated;
+            CoreManager.Instance.ActiveNodeChanged += CoreManager_ActiveNodeChanged;
+            CoreManager.Instance.ModeStateChanged += CoreManager_ModeStateChanged;
+            MainWindow.VisibilityToUserChanged += OnMainWindowVisibilityChanged;
+            this.Loaded += (_, _) => ApplyControlBarBrushes();
+            this.ActualThemeChanged += (_, _) => ApplyControlBarBrushes();
 
             UpdateControlBarUI();
             UpdateProxyModeUI();
             UpdateRoutingModeUI();
 
             AppSession.RoutingModeChanged += (_, _) => DispatcherQueue.TryEnqueue(UpdateRoutingModeUI);
+        }
+
+        private void CoreManager_ActiveNodeChanged(object? sender, EventArgs e)
+        {
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                // Sync list selection to the newly switched node (e.g. switched from Tray panel)
+                // BEFORE UpdateControlBarUI runs TriggerAiAndIpChecksAsync so exit IP & AI lights display properly!
+                if (!AppSession.Instance.IsAutoNodeSelect && string.IsNullOrEmpty(_editingNodeId))
+                {
+                    var activeMatch = FilteredServers.FirstOrDefault(s => s.Id == NodesManager.Instance.SelectedNodeId);
+                    if (activeMatch != null && !ReferenceEquals(ServersListView.SelectedItem, activeMatch))
+                    {
+                        ServersListView.SelectedItem = activeMatch;
+                    }
+                }
+
+                UpdateControlBarUI();
+                if (_isTopSheetOpen && CoreManager.Instance.IsRunning)
+                {
+                    var nodeName = AppSession.Instance.IsAutoNodeSelect
+                        ? $"{L.TrayPanel_AutoTitle} ({L.TrayPanel_AutoSubtitle})"
+                        : (NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId)?.Name ?? "---");
+                    TopSheetNodeNameText.Text = nodeName;
+                    if (!_isLatencyProbing)
+                        _ = RefreshTopSheetLatencyAsync();
+                }
+            });
+        }
+
+        private void CoreManager_ModeStateChanged(object? sender, EventArgs e)
+        {
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                UpdateProxyModeUI();
+                UpdateRoutingModeUI();
+            });
         }
 
         private void UpdateProxyModeUI()
@@ -258,8 +285,8 @@ namespace AnywhereWinUI.Views
             bool isTun = AppSession.Instance.EnableTunMode;
 
             var currentNode = ServersListView?.SelectedItem is ServerEntryItem selItem
-                ? NodesManager.Instance.Nodes.Find(n => n.Id == selItem.Id)
-                : NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                ? NodesManager.Instance.FindNode(selItem.Id)
+                : NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId);
 
             if (CustomConfigService.IsCustomNode(currentNode))
             {
@@ -295,84 +322,72 @@ namespace AnywhereWinUI.Views
                     _trafficTickCount = 0;
                     _realUpTraffic.Clear();
                     _realDownTraffic.Clear();
-                    // 更新节点名称
-                    var nodeName = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId)?.Name ?? "---";
+                    // 鏇存柊鑺傜偣鍚嶇О
+                    var nodeName = AppSession.Instance.IsAutoNodeSelect
+                        ? $"{L.TrayPanel_AutoTitle} ({L.TrayPanel_AutoSubtitle})"
+                        : (NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId)?.Name ?? "---");
                     TopSheetNodeNameText.Text = nodeName;
                 }
                 else
                 {
-                    // Bug 3: 停止后重置 TopSheet 所有显示值
-                    TopSheetUptimeText.Text = "00:00:00";
+                    // Bug 3: 鍋滄鍚庨噸缃?TopSheet 鎵€鏈夋樉绀哄€?                    TopSheetUptimeText.Text = "00:00:00";
                     TopSheetDownText.Text = "0 B/s";
                     TopSheetUpText.Text = "0 B/s";
                     TopSheetLatencyText.Text = "--- ms";
                     TopSheetNodeNameText.Text = "---";
                 }
 
-                string selectedId = NodesManager.Instance.SelectedNodeId;
-                foreach (var s in AllServers)
-                {
-                    s.ActiveIndicatorVisibility = (s.Id == selectedId && isRunning) ? Visibility.Visible : Visibility.Collapsed;
-                }
-                if (ViewModel.SortMode == ServerSortMode.Active)
-                {
-                    ViewModel.ApplyFilters();
-                }
+                ViewModel.SyncActiveNodeIndicators();
                 UpdateControlBarUI();
             });
+        }
+
+        private void ApplyControlBarBrushes()
+        {
+            bool isRunning = CoreManager.Instance.IsRunning;
+            bool isDark = ContentDialogExtensions.IsElementDark(this);
+
+            if (isRunning)
+            {
+                StatusDot.Fill = ContentDialogExtensions.LookupThemeBrush(
+                    "SystemFillColorSuccessBrush", isDark, Microsoft.UI.Colors.Green);
+                ActiveNodeText.Foreground = ContentDialogExtensions.LookupThemeBrush(
+                    "TextFillColorPrimaryBrush", isDark, isDark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black);
+            }
+            else
+            {
+                var secBrush = ContentDialogExtensions.LookupThemeBrush(
+                    "TextFillColorSecondaryBrush", isDark, Microsoft.UI.Colors.Gray);
+                StatusDot.Fill = secBrush;
+                ActiveNodeText.Foreground = secBrush;
+            }
         }
 
         private void UpdateControlBarUI()
         {
             bool isRunning = CoreManager.Instance.IsRunning;
             StartStopButton.IsChecked = isRunning;
+            ApplyControlBarBrushes();
+
             if (isRunning)
             {
-                if (Application.Current.Resources.TryGetValue("SystemFillColorSuccessBrush", out var sysSucc) && sysSucc is Microsoft.UI.Xaml.Media.Brush sucBrush)
-                {
-                    StatusDot.Fill = sucBrush;
-                }
-                else
-                {
-                    StatusDot.Fill = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Green);
-                }
-
-                // 恢复显示“概览”按钮（应对切页面后再切回来的情况）
+                // 鎭㈠鏄剧ず鈥滄瑙堚€濇寜閽紙搴斿鍒囬〉闈㈠悗鍐嶅垏鍥炴潵鐨勬儏鍐碉級
                 if (!_isTopSheetOpen)
                 {
                     ReopenTopSheetButton.Visibility = Visibility.Visible;
                 }
 
-                string selectedName = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId)?.Name ?? L.Common_UnknownNode;
+                string selectedName = AppSession.Instance.IsAutoNodeSelect
+                    ? $"{L.TrayPanel_AutoTitle} 路 {L.TrayPanel_AutoSubtitle}"
+                    : (NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId)?.Name ?? L.Common_UnknownNode);
                 ActiveNodeText.Text = selectedName;
 
-                if (Application.Current.Resources.TryGetValue("TextFillColorPrimaryBrush", out var txtPri) && txtPri is Microsoft.UI.Xaml.Media.Brush priBrush)
-                {
-                    ActiveNodeText.Foreground = priBrush;
-                }
-                else
-                {
-                    ActiveNodeText.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Black);
-                }
-                
                 _ = TriggerAiAndIpChecksAsync();
             }
             else
             {
-                if (Application.Current.Resources.TryGetValue("TextFillColorSecondaryBrush", out var txtSec) && txtSec is Microsoft.UI.Xaml.Media.Brush secBrush)
-                {
-                    StatusDot.Fill = secBrush;
-                    ActiveNodeText.Foreground = secBrush;
-                }
-                else
-                {
-                    var fallbackBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Gray);
-                    StatusDot.Fill = fallbackBrush;
-                    ActiveNodeText.Foreground = fallbackBrush;
-                }
-
                 ActiveNodeText.Text = L.Common_Disconnected;
-                
+
                 _aiCheckCts?.Cancel();
                 UpdateAiAndIpDisplay();
                 DownSpeedText.Text = "0.0 KB/s";
@@ -388,19 +403,23 @@ namespace AnywhereWinUI.Views
 
                 if (!isConnected)
                 {
-                    // 优先使用 ListView 当前选中的节点，而不是上次持久化的旧节点
+                    // 浼樺厛浣跨敤 ListView 褰撳墠閫変腑鐨勮妭鐐癸紝鑰屼笉鏄笂娆℃寔涔呭寲鐨勬棫鑺傜偣
                     if (ServersListView.SelectedItem is ServerEntryItem selectedItem)
                     {
                         NodesManager.Instance.SelectedNodeId = selectedItem.Id;
                         NodesManager.Instance.Save();
                     }
-                    else if (string.IsNullOrEmpty(NodesManager.Instance.SelectedNodeId) && NodesManager.Instance.Nodes.Count > 0)
+                    else if (string.IsNullOrEmpty(NodesManager.Instance.SelectedNodeId))
                     {
-                        NodesManager.Instance.SelectedNodeId = NodesManager.Instance.Nodes[0].Id;
-                        NodesManager.Instance.Save();
+                        var snap = NodesManager.Instance.GetNodesSnapshot();
+                        if (snap.Count > 0)
+                        {
+                            NodesManager.Instance.SelectedNodeId = snap[0].Id;
+                            NodesManager.Instance.Save();
+                        }
                     }
 
-                    var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                    var node = NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId);
                     bool isCustomNode = CustomConfigService.IsCustomNode(node);
                     bool needsGlobalTunAdmin = AppSession.Instance.EnableTunMode && !isCustomNode && !Helpers.AdminHelper.IsAdministrator();
                     bool needsCustomTunAdmin = CustomConfigService.RequiresTunAdmin(node);
@@ -465,7 +484,7 @@ namespace AnywhereWinUI.Views
                     }
                     else
                     {
-                        // 打开下拉卡片
+                        // 鎵撳紑涓嬫媺鍗＄墖
                         StartStopButton.IsChecked = true;
                         ReopenTopSheetButton.Visibility = Visibility.Collapsed;
                         OpenTopSheet();
@@ -498,30 +517,48 @@ namespace AnywhereWinUI.Views
         {
             if (sender is MenuFlyoutItem item && item.Tag is string mode)
             {
-                AppSession.Instance.RoutingMode = mode;
-                Helpers.LocalSettingsHelper.SetValue("routingMode", mode);
+                await CoreManager.Instance.SetRoutingModeAsync(mode);
                 UpdateRoutingModeUI();
                 AppSession.OnRoutingModeChanged(mode);
+            }
+        }
 
+        private void OnMainWindowVisibilityChanged(object? sender, bool isVisible)
+        {
+            if (!isVisible) return;
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                var latest = CoreManager.Instance.LatestTrafficStats;
+                DownSpeedText.Text = FormatBytes(latest.DownSpeed) + "/s";
+                UpSpeedText.Text = FormatBytes(latest.UpSpeed) + "/s";
+                SessionUsageText.Text = FormatBytes(latest.Down + latest.Up);
                 if (CoreManager.Instance.IsRunning)
                 {
-                    CoreManager.Instance.AppendLog("[系统] 检测到路由模式更新，正在自动重启代理引擎以重新加载配置...");
-                    
-                    var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
-                    if (node != null)
+                    TopSheetUptimeText.Text = (DateTime.Now - _sessionStartTime).ToString(@"hh\:mm\:ss");
+                    if (_isTopSheetOpen)
                     {
-                        string realConfig = await ConfigBuilder.BuildAsync(node);
-                        await CoreManager.Instance.StopAsync();
-                        await CoreManager.Instance.StartAsync(realConfig);
+                        TopSheetDownText.Text = DownSpeedText.Text;
+                        TopSheetUpText.Text = UpSpeedText.Text;
+                    }
+                    if (_pendingAiAndIpCheckOnShow)
+                    {
+                        _ = TriggerAiAndIpChecksAsync();
                     }
                 }
-            }
+            });
         }
 
         private void CoreManager_TrafficUpdated(object? sender, (long Down, long Up, long DownSpeed, long UpSpeed) e)
         {
+            // True tray hibernation: zero closure allocation, zero UI-thread wakeups,
+            // and zero background latency probes while MainWindow is hidden to tray!
+            if (!MainWindow.IsVisibleToUser)
+                return;
+
             DispatcherQueue.TryEnqueue(() =>
             {
+                if (!MainWindow.IsVisibleToUser) return;
+
                 DownSpeedText.Text = FormatBytes(e.DownSpeed) + "/s";
                 UpSpeedText.Text = FormatBytes(e.UpSpeed) + "/s";
                 SessionUsageText.Text = FormatBytes(e.Down + e.Up);
@@ -530,7 +567,6 @@ namespace AnywhereWinUI.Views
                 {
                     TopSheetUptimeText.Text = (DateTime.Now - _sessionStartTime).ToString(@"hh\:mm\:ss");
                     
-                    // Bug 4: 只有面板打开时才写入数据集合
                     if (_isTopSheetOpen)
                     {
                         TopSheetDownText.Text = DownSpeedText.Text;
@@ -543,7 +579,6 @@ namespace AnywhereWinUI.Views
                         if (_realUpTraffic.Count > 60) _realUpTraffic.RemoveAt(0);
                     }
 
-                    // Bug 5: 防重入保护
                     _trafficTickCount++;
                     if (_trafficTickCount % 10 == 0 && _isTopSheetOpen && !_isLatencyProbing)
                     {
@@ -618,22 +653,38 @@ namespace AnywhereWinUI.Views
 
         private void ServerSearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
         {
-            if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
+            if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput)
             {
-                var query = sender.Text.Trim().ToLower();
-                if (string.IsNullOrEmpty(query))
-                {
-                    sender.ItemsSource = null;
-                }
-                else
-                {
-                    sender.ItemsSource = AllServers
-                        .Where(s => s.Name.ToLower().Contains(query) || s.Host.ToLower().Contains(query))
-                        .Take(20)
-                        .ToList();
-                }
+                ApplyFilters();
+                return;
             }
-            ApplyFilters();
+
+            if (_searchDebounceTimer == null)
+            {
+                _searchDebounceTimer = DispatcherQueue.CreateTimer();
+                _searchDebounceTimer.Interval = TimeSpan.FromMilliseconds(150);
+                _searchDebounceTimer.IsRepeating = false;
+                _searchDebounceTimer.Tick += (_, _) =>
+                {
+                    var query = ServerSearchBox.Text.Trim();
+                    if (string.IsNullOrEmpty(query))
+                    {
+                        ServerSearchBox.ItemsSource = null;
+                    }
+                    else
+                    {
+                        ServerSearchBox.ItemsSource = AllServers
+                            .Where(s => s.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                                        s.Host.Contains(query, StringComparison.OrdinalIgnoreCase))
+                            .Take(20)
+                            .ToList();
+                    }
+                    ApplyFilters();
+                };
+            }
+
+            _searchDebounceTimer.Stop();
+            _searchDebounceTimer.Start();
         }
 
         private void ServerSearchBox_SuggestionChosen(AutoSuggestBox sender, AutoSuggestBoxSuggestionChosenEventArgs args)
@@ -673,9 +724,8 @@ namespace AnywhereWinUI.Views
 
         private void GroupFilterComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            // 直接更新 ViewModel，触发 OnSelectedGroupFilterIdChanged → ViewModel.ApplyFilters()
-            // 无需再调 View 的 ApplyFilters()，避免列表双重重建
-            if (GroupFilterComboBox.SelectedValue is string selectedGroupId)
+            // 鐩存帴鏇存柊 ViewModel锛岃Е鍙?OnSelectedGroupFilterIdChanged 鈫?ViewModel.ApplyFilters()
+            // 鏃犻渶鍐嶈皟 View 鐨?ApplyFilters()锛岄伩鍏嶅垪琛ㄥ弻閲嶉噸寤?            if (GroupFilterComboBox.SelectedValue is string selectedGroupId)
             {
                 ViewModel.SelectedGroupFilterId = selectedGroupId;
             }
@@ -688,18 +738,16 @@ namespace AnywhereWinUI.Views
                 item.Tag is string tag &&
                 Enum.TryParse<ServerSortMode>(tag, out var mode))
             {
-                ViewModel.SortMode = mode;  // 自动触发 OnSortModeChanged → ApplyFilters()
+                ViewModel.SortMode = mode;  // 鑷姩瑙﹀彂 OnSortModeChanged 鈫?ApplyFilters()
                 UpdateSortMenuCheckedState();
-                // 无需手动再调 ApplyFilters()，避免列表闪烁重建两次
-            }
+                // 鏃犻渶鎵嬪姩鍐嶈皟 ApplyFilters()锛岄伩鍏嶅垪琛ㄩ棯鐑侀噸寤轰袱娆?            }
         }
 
         private async void RefreshSubButton_Click(object sender, RoutedEventArgs e)
         {
             var selectedGroupId = ViewModel.SelectedGroupFilterId;
 
-            // 仅在当前选中的是具体订阅分组时执行刷新
-            if (string.IsNullOrEmpty(selectedGroupId) ||
+            // 浠呭湪褰撳墠閫変腑鐨勬槸鍏蜂綋璁㈤槄鍒嗙粍鏃舵墽琛屽埛鏂?            if (string.IsNullOrEmpty(selectedGroupId) ||
                 selectedGroupId == "__all__" ||
                 selectedGroupId == "__favorites__" ||
                 selectedGroupId == "__manual__")
@@ -784,7 +832,7 @@ namespace AnywhereWinUI.Views
             var visual = ElementCompositionPreview.GetElementVisual(TopSheetOverlay);
             var compositor = visual.Compositor;
 
-            // 初始化位置（隐藏在上方）
+            // 鍒濆鍖栦綅缃紙闅愯棌鍦ㄤ笂鏂癸級
             ElementCompositionPreview.SetIsTranslationEnabled(TopSheetOverlay, true);
             var properties = visual.Properties;
             
@@ -806,19 +854,16 @@ namespace AnywhereWinUI.Views
 
             _isTopSheetOpen = true;
 
-            // 打开时更新节点名称
-            var nodeName = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId)?.Name ?? "---";
+            // 鎵撳紑鏃舵洿鏂拌妭鐐瑰悕绉?            var nodeName = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId)?.Name ?? "---";
             TopSheetNodeNameText.Text = nodeName;
 
-            // 打开时立刻探测一次延迟
-            if (!_isLatencyProbing)
+            // 鎵撳紑鏃剁珛鍒绘帰娴嬩竴娆″欢杩?            if (!_isLatencyProbing)
                 _ = RefreshTopSheetLatencyAsync();
         }
 
         private async Task RefreshTopSheetLatencyAsync()
         {
-            // Bug 5: 防重入保护
-            if (_isLatencyProbing) return;
+            // Bug 5: 闃查噸鍏ヤ繚鎶?            if (_isLatencyProbing) return;
             _isLatencyProbing = true;
             DispatcherQueue.TryEnqueue(() => TopSheetLatencyText.Text = "--- ms");
             try
@@ -991,7 +1036,7 @@ namespace AnywhereWinUI.Views
                 float h = (float)QrCardBorder.ActualHeight;
                 visual.CenterPoint = new System.Numerics.Vector3(w / 2f, h, 0f);
 
-                // Spring scale — DampingRatio < 1 = underdamped = natural bounce
+                // Spring scale 鈥?DampingRatio < 1 = underdamped = natural bounce
                 var spring = compositor.CreateSpringVector3Animation();
                 spring.InitialValue = new System.Numerics.Vector3(0.82f, 0.82f, 1f);
                 spring.FinalValue   = new System.Numerics.Vector3(1f, 1f, 1f);
@@ -1096,7 +1141,7 @@ namespace AnywhereWinUI.Views
             }
             catch { }
 
-            // Visual feedback: green + "已复制！"
+            // Visual feedback: green + "宸插鍒讹紒"
             CopyLinkButtonText.Text   = L.Servers_Copied;
             CopyLinkButton.Background = new SolidColorBrush(Color.FromArgb(255, 16, 185, 129));
 
@@ -1199,7 +1244,7 @@ namespace AnywhereWinUI.Views
 
             var shareAllItem = new MenuFlyoutItem
             {
-                Text = "全部分享节点",
+                Text = "鍏ㄩ儴鍒嗕韩鑺傜偣",
                 Icon = new FontIcon { Glyph = "\uE8C8" }
             };
             shareAllItem.Click += ShareAllServers_Click;
@@ -1472,7 +1517,7 @@ namespace AnywhereWinUI.Views
                 bool wasRunning = CoreManager.Instance.IsRunning;
                 if (wasRunning)
                 {
-                    CoreManager.Instance.AppendLog("[系统] 检测到代理模式更新，正在自动重启代理引擎以重新加载配置...");
+                    CoreManager.Instance.AppendLog("[绯荤粺] 妫€娴嬪埌浠ｇ悊妯″紡鏇存柊锛屾鍦ㄨ嚜鍔ㄩ噸鍚唬鐞嗗紩鎿庝互閲嶆柊鍔犺浇閰嶇疆...");
                     await CoreManager.Instance.StopAsync();
                 }
 
@@ -1505,7 +1550,7 @@ namespace AnywhereWinUI.Views
                 XamlRoot = this.XamlRoot
             };
 
-            // Intercept the "添加" primary button: run add+sync, cancel close on failure
+            // Intercept the "娣诲姞" primary button: run add+sync, cancel close on failure
             dialog.PrimaryButtonClick += async (d, args) =>
             {
                 var deferral = args.GetDeferral();
@@ -1624,7 +1669,7 @@ namespace AnywhereWinUI.Views
                 }
                 else
                 {
-                    // SelectedItem is null — this can happen when ApplyFilters() rebuilds
+                    // SelectedItem is null 鈥?this can happen when ApplyFilters() rebuilds
                     // FilteredServers (e.g. after a latency test completes in Latency sort mode)
                     // and WinUI temporarily clears the selection before restoring it.
                     // If _lastSelectedNodeId is still present in the (now rebuilt) list, restore
@@ -2009,7 +2054,7 @@ namespace AnywhereWinUI.Views
                             XamlRoot = this.XamlRoot
                         };
 
-                        // ── X close button (use FontIcon so Win10/11 automatically pick SymbolThemeFontFamily) ──
+                        // 鈹€鈹€ X close button (use FontIcon so Win10/11 automatically pick SymbolThemeFontFamily) 鈹€鈹€
                         var closeBtn = new Button
                         {
                             Content = new FontIcon { Glyph = "\uE711", FontSize = 12 },
@@ -2022,7 +2067,7 @@ namespace AnywhereWinUI.Views
                             closeBtn.Style = (Style)subtleStyle;
                         closeBtn.Click += (_, _) => dialog.Hide();
 
-                        // ── Header row (title + X) ──
+                        // 鈹€鈹€ Header row (title + X) 鈹€鈹€
                         var header = new Grid { Margin = new Thickness(0, 0, 0, 0) };
                         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -2038,7 +2083,7 @@ namespace AnywhereWinUI.Views
                         header.Children.Add(titleText);
                         header.Children.Add(closeBtn);
 
-                        // ── Link box ──
+                        // 鈹€鈹€ Link box 鈹€鈹€
                         var linkBox = new TextBox
                         {
                             Text = link,
@@ -2046,7 +2091,7 @@ namespace AnywhereWinUI.Views
                             TextWrapping = TextWrapping.Wrap,
                             AcceptsReturn = false,
                         };
-                        // ── Name row (server name + copy icon button) ──
+                        // 鈹€鈹€ Name row (server name + copy icon button) 鈹€鈹€
                         var copyIcon = new FontIcon { Glyph = "\uE8C8", FontSize = 14 };
                         var nameCopyBtn = new Button
                         {
@@ -2170,8 +2215,7 @@ namespace AnywhereWinUI.Views
                     "NOWHERE" => 12,
                     _ => 0
                 };
-                // 暂存 Encryption 到 Tag 中，以便 UpdateFormFieldsVisibility 能够读取到要恢复的值
-                ServerEncryptionInput.Tag = node.Encryption;
+                // 鏆傚瓨 Encryption 鍒?Tag 涓紝浠ヤ究 UpdateFormFieldsVisibility 鑳藉璇诲彇鍒拌鎭㈠鐨勫€?                ServerEncryptionInput.Tag = node.Encryption;
                 ServerProtocolInput.SelectedIndex = idx;
 
                 // Load newly supported fields

@@ -17,8 +17,10 @@ using Microsoft.UI;
 
 namespace AnywhereWinUI.Views
 {
-    public sealed partial class SettingsPage : Page
+    public sealed partial class SettingsPage : Page, INotifyPropertyChanged
     {
+        public event PropertyChangedEventHandler? PropertyChanged;
+
         public ViewModels.SettingsViewModel ViewModel { get; }
         public ViewModels.MainViewModel MainViewModel { get; }
 
@@ -67,15 +69,61 @@ namespace AnywhereWinUI.Views
             NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Disabled;
             ViewModel = ((App)Application.Current).Services.GetService(typeof(ViewModels.SettingsViewModel)) as ViewModels.SettingsViewModel;
             MainViewModel = ((App)Application.Current).Services.GetService(typeof(ViewModels.MainViewModel)) as ViewModels.MainViewModel;
+            if (ViewModel != null)
+            {
+                ViewModel.LoadSettings();
+                ViewModel.PropertyChanged += ViewModel_PropertyChanged;
+            }
             this.InitializeComponent();
             InitializeSettings();
             _isLoaded = true;
         }
 
+        private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName is nameof(SsColor)
+                or nameof(VlessColor)
+                or nameof(VmessColor)
+                or nameof(Hysteria2Color)
+                or nameof(TrojanColor)
+                or nameof(FallbackColor))
+            {
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(e.PropertyName));
+            }
+        }
+
         protected override void OnNavigatedFrom(Microsoft.UI.Xaml.Navigation.NavigationEventArgs e)
         {
             base.OnNavigatedFrom(e);
+            if (ViewModel != null)
+            {
+                ViewModel.PropertyChanged -= ViewModel_PropertyChanged;
+            }
             this.Bindings.StopTracking();
+        }
+
+        private static async Task HideDialogAndWaitClosedAsync(ContentDialog dialog)
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Windows.Foundation.TypedEventHandler<ContentDialog, ContentDialogClosedEventArgs>? onClosed = null;
+            onClosed = (s, _) =>
+            {
+                s.Closed -= onClosed;
+                tcs.TrySetResult(true);
+            };
+            dialog.Closed += onClosed;
+            try
+            {
+                dialog.Hide();
+            }
+            catch
+            {
+                dialog.Closed -= onClosed;
+                return;
+            }
+
+            await Task.WhenAny(tcs.Task, Task.Delay(500));
+            dialog.Closed -= onClosed;
         }
 
         private void InitializeSettings()
@@ -135,6 +183,20 @@ namespace AnywhereWinUI.Views
             }
         }
 
+        public void SelectCategory(string categoryTag)
+        {
+            if (CategoriesListView == null || string.IsNullOrWhiteSpace(categoryTag)) return;
+            foreach (var obj in CategoriesListView.Items)
+            {
+                if (obj is ListViewItem item &&
+                    string.Equals(item.Tag?.ToString(), categoryTag, StringComparison.OrdinalIgnoreCase))
+                {
+                    CategoriesListView.SelectedItem = item;
+                    break;
+                }
+            }
+        }
+
         private void CategoriesListView_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (CategoriesListView == null) return;
@@ -150,6 +212,7 @@ namespace AnywhereWinUI.Views
                 if (BackupPanel != null) BackupPanel.Visibility = Visibility.Collapsed;
                 if (AutostartPanel != null) AutostartPanel.Visibility = Visibility.Collapsed;
                 if (AboutPanel != null) AboutPanel.Visibility = Visibility.Collapsed;
+                if (GitHubStarTeachingTip != null && GitHubStarTeachingTip.IsOpen) GitHubStarTeachingTip.IsOpen = false;
 
                 switch (tag)
                 {
@@ -164,36 +227,160 @@ namespace AnywhereWinUI.Views
                         if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatColorsSub;
                         break;
                     case "Routing":
+                        if (RoutingPanel == null)
+                        {
+                            FindName(nameof(RoutingPanel));
+                            this.Bindings.Update();
+                            RefreshCoreVersionUI();
+                        }
                         if (RoutingPanel != null) RoutingPanel.Visibility = Visibility.Visible;
                         if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatRoutingTitle;
                         if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatRoutingSub;
                         break;
                     case "DnsSettings":
+                        if (DnsSettingsPanel == null)
+                        {
+                            FindName(nameof(DnsSettingsPanel));
+                            this.Bindings.Update();
+                            RefreshCoreVersionUI();
+                        }
                         if (DnsSettingsPanel != null) DnsSettingsPanel.Visibility = Visibility.Visible;
                         if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatDnsTitle;
                         if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatDnsSub;
                         break;
                     case "Tailscale":
+                        if (TailscalePanel == null)
+                        {
+                            FindName(nameof(TailscalePanel));
+                            this.Bindings.Update();
+                        }
                         if (TailscalePanel != null) TailscalePanel.Visibility = Visibility.Visible;
                         if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatTailscaleTitle;
                         if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatTailscaleSub;
                         break;
                     case "Backup":
+                        if (BackupPanel == null)
+                        {
+                            FindName(nameof(BackupPanel));
+                            this.Bindings.Update();
+                        }
                         if (BackupPanel != null) BackupPanel.Visibility = Visibility.Visible;
                         if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatBackupTitle;
                         if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatBackupSub;
                         break;
                     case "Autostart":
+                        if (AutostartPanel == null)
+                        {
+                            FindName(nameof(AutostartPanel));
+                            this.Bindings.Update();
+                        }
                         if (AutostartPanel != null) AutostartPanel.Visibility = Visibility.Visible;
                         if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatAutostartTitle;
                         if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatAutostartSub;
                         break;
                     case "About":
+                        if (AboutPanel == null)
+                        {
+                            FindName(nameof(AboutPanel));
+                            this.Bindings.Update();
+                            if (GitHubStarTeachingTip != null && GitHubLinkButton != null)
+                            {
+                                GitHubStarTeachingTip.Target = GitHubLinkButton;
+                            }
+                            SetCoreEngineComboSelection(AppSession.Instance.CoreEngine);
+                            RefreshCoreVersionUI();
+                        }
                         if (AboutPanel != null) AboutPanel.Visibility = Visibility.Visible;
                         if (DetailCategoryTitle != null) DetailCategoryTitle.Text = L.Settings_CatAboutTitle;
                         if (DetailCategorySubtitle != null) DetailCategorySubtitle.Text = L.Settings_CatAboutSub;
+                        ShowGitHubStarTipIfFirstTimeAsync();
                         break;
                 }
+            }
+        }
+
+        private const string GitHubStarTipShownKey = "hasShownGitHubStarTip";
+        private const string GitHubRepoUrl = "https://github.com/yaog6700-bit/Swell-Proxy";
+
+        private async void ShowGitHubStarTipIfFirstTimeAsync()
+        {
+            if (GitHubStarTeachingTip == null || GitHubLinkButton == null) return;
+            if (Helpers.LocalSettingsHelper.TryGetValue<bool>(GitHubStarTipShownKey, out var shown) && shown)
+            {
+                return;
+            }
+
+            // 等待面板入场动画完成后再弹出，确保气泡箭头准确指向 GitHub 图标
+            await Task.Delay(380);
+            if (AboutPanel?.Visibility != Visibility.Visible || !GitHubLinkButton.IsLoaded)
+            {
+                return;
+            }
+            if (Helpers.LocalSettingsHelper.TryGetValue<bool>(GitHubStarTipShownKey, out shown) && shown)
+            {
+                return;
+            }
+
+            GitHubStarTeachingTip.RequestedTheme = Helpers.ContentDialogExtensions.ResolveAppTheme();
+            if (string.Equals(MainWindow.Instance?.ActiveBackdrop, "Acrylic", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isDark = Helpers.ContentDialogExtensions.IsDarkThemeActive();
+                var baseColor = isDark
+                    ? Windows.UI.Color.FromArgb(255, 44, 44, 44)
+                    : Windows.UI.Color.FromArgb(255, 252, 252, 252);
+                GitHubStarTeachingTip.Background = new Microsoft.UI.Xaml.Media.AcrylicBrush
+                {
+                    TintColor = baseColor,
+                    FallbackColor = baseColor,
+                    TintOpacity = 0.72,
+                    TintLuminosityOpacity = 0.85
+                };
+            }
+            else
+            {
+                GitHubStarTeachingTip.ClearValue(TeachingTip.BackgroundProperty);
+            }
+
+            GitHubStarTeachingTip.Title = L.Settings_GitHubStarTipTitle;
+            GitHubStarTeachingTip.Subtitle = L.Settings_GitHubStarTipSubtitle;
+            GitHubStarTeachingTip.ActionButtonContent = L.Settings_GitHubStarTipAction;
+            GitHubStarTeachingTip.CloseButtonContent = L.Settings_GitHubStarTipClose;
+            GitHubStarTeachingTip.IsOpen = true;
+        }
+
+        private void MarkGitHubStarTipShown()
+        {
+            Helpers.LocalSettingsHelper.SetValue(GitHubStarTipShownKey, true);
+        }
+
+        private async void GitHubStarTeachingTip_ActionButtonClick(TeachingTip sender, object args)
+        {
+            MarkGitHubStarTipShown();
+            sender.IsOpen = false;
+            try
+            {
+                await Windows.System.Launcher.LaunchUriAsync(new Uri(GitHubRepoUrl));
+            }
+            catch { }
+        }
+
+        private void GitHubStarTeachingTip_CloseButtonClick(TeachingTip sender, object args)
+        {
+            MarkGitHubStarTipShown();
+            sender.IsOpen = false;
+        }
+
+        private void GitHubStarTeachingTip_Closed(TeachingTip sender, TeachingTipClosedEventArgs args)
+        {
+            MarkGitHubStarTipShown();
+        }
+
+        private void GitHubLinkButton_Click(object sender, RoutedEventArgs e)
+        {
+            MarkGitHubStarTipShown();
+            if (GitHubStarTeachingTip != null && GitHubStarTeachingTip.IsOpen)
+            {
+                GitHubStarTeachingTip.IsOpen = false;
             }
         }
 
@@ -317,27 +504,27 @@ namespace AnywhereWinUI.Views
 
         private async void ExportBackupButton_Click(object sender, RoutedEventArgs e)
         {
-            var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(MainWindow.Instance!.AppWindow.Id)
-            {
-                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary,
-                SuggestedFileName = $"SwellProxy_Backup_{DateTime.Now:yyyyMMdd_HHmm}"
-            };
-            picker.FileTypeChoices.Add("Swell Proxy Backup", new List<string> { ".zip" });
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(MainWindow.Instance);
+            var savePath = await Helpers.Win32FilePickerHelper.PickSaveFileAsync(
+                hwnd,
+                suggestedFileName: $"SwellProxy_Backup_{DateTime.Now:yyyyMMdd_HHmm}.zip",
+                defaultExtension: "zip",
+                filters: [(L.Settings_BackupFilterName, "*.zip")],
+                title: L.Settings_ExportBtnText);
 
-            var file = await picker.PickSaveFileAsync();
-            if (file != null)
+            if (!string.IsNullOrWhiteSpace(savePath))
             {
                 try
                 {
                     ExportBackupButton.IsEnabled = false;
                     ExportBackupButton.Content = L.Settings_ExportingBtn;
 
-                    await NodesManager.Instance.ExportBackupAsync(file.Path);
+                    await NodesManager.Instance.ExportBackupAsync(savePath);
 
                     var dialog = new ContentDialog
                     {
                         Title = L.Settings_ExportSuccessTitle,
-                        Content = string.Format(L.Settings_ExportSuccessFmt, file.Path),
+                        Content = string.Format(L.Settings_ExportSuccessFmt, savePath),
                         CloseButtonText = L.Dialog_OK,
                         XamlRoot = this.XamlRoot
                     };
@@ -390,11 +577,21 @@ namespace AnywhereWinUI.Views
                     ImportBackupButton.Content = L.Settings_ImportingBtn;
 
                     await NodesManager.Instance.ImportBackupAsync(backupFilePath);
+                    AppSession.Instance.ClearHotSwitchTags();
 
-                    // Re-load UI states from newly imported config
-                    ViewModel.LoadSettings();
+                    // Re-load UI states & ServersViewModel from newly imported config
+                    ViewModel?.LoadSettings();
+                    if (((App)Application.Current).Services.GetService(typeof(ViewModels.ServersViewModel)) is ViewModels.ServersViewModel serversVm)
+                    {
+                        serversVm.LoadSubscriptions();
+                        serversVm.LoadServersList();
+                    }
+                    MainWindow.Instance?.UpdateRoutingNavVisibility();
+                    MainWindow.Instance?.UpdateDashboardNavVisibility();
+                    MainWindow.Instance?.UpdatePluginsNavVisibility();
                     InitializeSettings();
                     RefreshServersPage();
+                    this.Bindings.Update();
 
                     var dialog = new ContentDialog
                     {
@@ -771,9 +968,8 @@ namespace AnywhereWinUI.Views
                 try
                 {
                     CoreManager.Instance.AppendLog(string.Format(L.Shoes_EngineSwitchedRestartFmt, targetEngine));
-                    var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                    var node = NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId);
                     string runtimeCfg = await ConfigBuilder.BuildAsync(node);
-                    await CoreManager.Instance.StopAsync();
                     await CoreManager.Instance.StartAsync(runtimeCfg);
                 }
                 catch (Exception ex)
@@ -877,8 +1073,7 @@ namespace AnywhereWinUI.Views
                 try
                 {
                     await updateTask;
-                    progressDialog.Hide();
-                    await Task.Delay(50);
+                    await HideDialogAndWaitClosedAsync(progressDialog);
 
                     RefreshCoreVersionUI();
 
@@ -899,8 +1094,7 @@ namespace AnywhereWinUI.Views
                 }
                 catch (Exception ex)
                 {
-                    progressDialog.Hide();
-                    await Task.Delay(50);
+                    await HideDialogAndWaitClosedAsync(progressDialog);
                     var errDialog = new ContentDialog
                     {
                         Title = L.Settings_UpdateFailTitle,
@@ -1089,8 +1283,7 @@ namespace AnywhereWinUI.Views
                 try
                 {
                     await updateTask;
-                    progressDialog.Hide();
-                    await Task.Delay(50);
+                    await HideDialogAndWaitClosedAsync(progressDialog);
 
                     RefreshCoreVersionUI();
 
@@ -1106,8 +1299,7 @@ namespace AnywhereWinUI.Views
                 }
                 catch (Exception ex)
                 {
-                    progressDialog.Hide();
-                    await Task.Delay(50);
+                    await HideDialogAndWaitClosedAsync(progressDialog);
                     var errDialog = new ContentDialog
                     {
                         Title = L.Settings_UpdateFailTitle,
@@ -1138,13 +1330,37 @@ namespace AnywhereWinUI.Views
 
         private async void CheckAppUpdateButton_Click(object sender, RoutedEventArgs e)
         {
+            if (AppUpdateService.CurrentStage is AppUpdateStage.Downloading or AppUpdateStage.Installing)
+            {
+                return;
+            }
+
+            if (AppUpdateService.HasPendingUpdate)
+            {
+                var readyDialog = new ContentDialog
+                {
+                    Title = L.Settings_AppReadyTitle,
+                    Content = string.Format(L.Settings_AppReadyFmt, AppUpdateService.PendingVersionTag ?? string.Empty),
+                    PrimaryButtonText = L.Settings_RestartNowBtn,
+                    CloseButtonText = L.Dialog_Cancel,
+                    XamlRoot = this.XamlRoot
+                };
+                if (await readyDialog.WithAppTheme().ShowAsync() == ContentDialogResult.Primary)
+                {
+                    await AppUpdateService.ApplyPendingUpdateAndRestartAsync();
+                }
+                return;
+            }
+
             CheckAppUpdateButton.IsEnabled = false;
             CheckAppUpdateButton.Content = L.Settings_CheckingBtn;
 
             try
             {
                 var updater = new AppUpdateService();
-                var proxyUrl = CoreManager.Instance.IsRunning ? $"socks5://127.0.0.1:{AppSession.Instance.MixedPort}" : null;
+                var proxyUrl = CoreManager.Instance.IsRunning && AppSession.Instance.EffectiveHttpProxyPort is int p && p > 0
+                    ? $"http://127.0.0.1:{p}"
+                    : null;
                 var info = await updater.CheckAsync(proxyUrl, CancellationToken.None);
 
                 if (info == null)
@@ -1160,6 +1376,8 @@ namespace AnywhereWinUI.Views
                     return;
                 }
 
+                AppUpdateService.SetAvailableUpdate(info);
+
                 var confirmDialog = new ContentDialog
                 {
                     Title = L.Settings_NewVerTitle,
@@ -1174,86 +1392,80 @@ namespace AnywhereWinUI.Views
                     return;
                 }
 
-                var progressText = new TextBlock { Text = L.Settings_PreparingDownload, Margin = new Thickness(0, 0, 0, 10) };
-                var progressBar = new ProgressBar { IsIndeterminate = true, Width = 300 };
-                var stackPanel = new StackPanel { Children = { progressText, progressBar } };
-
-                var progressDialog = new ContentDialog
+                // Delegate to unified AppUpdateService background downloader so Tray Panel & Settings stay synced
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                void OnState(object? _, EventArgs __)
                 {
-                    Title = L.Settings_UpdatingAppTitle,
-                    Content = stackPanel,
-                    XamlRoot = this.XamlRoot
-                };
-
-                var progress = new Progress<AnywhereWinUI.Models.ProgressDialogUpdate>(msg =>
-                {
-                    DispatcherQueue.TryEnqueue(() => {
-                        progressText.Text = msg.StatusText;
-                        if (msg.PercentComplete.HasValue)
+                    var stage = AppUpdateService.CurrentStage;
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (CheckAppUpdateButton == null) return;
+                        if (stage == AppUpdateStage.Downloading)
                         {
-                            progressBar.IsIndeterminate = false;
-                            progressBar.Value = msg.PercentComplete.Value;
+                            int pct = Math.Max(0, AppUpdateService.DownloadPercent);
+                            CheckAppUpdateButton.Content = string.Format(L.Settings_AppDownloadingBtnFmt, pct);
+                        }
+                        else if (stage == AppUpdateStage.Installing)
+                        {
+                            CheckAppUpdateButton.Content = L.Update_Extracting;
                         }
                     });
-                });
 
-                var updateTask = updater.DownloadVerifyAndExtractAsync(info, proxyUrl, progress, CancellationToken.None);
-                
-                _ = progressDialog.WithAppTheme().ShowAsync();
-                
-                try
-                {
-                    var staging = await updateTask;
-                    progressDialog.Hide();
-                    await Task.Delay(50);
-
-                    var successDialog = new ContentDialog
+                    if (stage is AppUpdateStage.Ready or AppUpdateStage.Failed or AppUpdateStage.Available or AppUpdateStage.Idle)
                     {
-                        Title = L.Settings_AppReadyTitle,
-                        Content = string.Format(L.Settings_AppReadyFmt, info.TagName),
-                        PrimaryButtonText = L.Settings_RestartNowBtn,
-                        XamlRoot = this.XamlRoot
-                    };
-                    
-                    if (await successDialog.WithAppTheme().ShowAsync() == ContentDialogResult.Primary)
-                    {
-                        if (CoreManager.Instance.IsRunning)
-                        {
-                            await CoreManager.Instance.StopAsync();
-                        }
-                        updater.LaunchUpdater(staging);
-                        Application.Current.Exit();
+                        tcs.TrySetResult(stage == AppUpdateStage.Ready);
                     }
                 }
-                catch (Exception ex)
+
+                AppUpdateService.StateChanged += OnState;
+                try
                 {
-                    progressDialog.Hide();
-                    await Task.Delay(50);
-                    var errDialog = new ContentDialog
+                    AppUpdateService.StartBackgroundDownload(info);
+                    await tcs.Task;
+
+                    if (AppUpdateService.CurrentStage == AppUpdateStage.Failed && !string.IsNullOrEmpty(AppUpdateService.LastError))
                     {
-                        Title = L.Settings_UpdateFailTitle,
-                        Content = ex.Message,
-                        CloseButtonText = L.Dialog_OK,
-                        XamlRoot = this.XamlRoot
-                    };
-                    await errDialog.WithAppTheme().ShowAsync();
+                        var dialogRoot = this.XamlRoot ?? MainWindow.Instance?.Content?.XamlRoot;
+                        if (dialogRoot != null)
+                        {
+                            var errDialog = new ContentDialog
+                            {
+                                Title = L.Settings_UpdateFailTitle,
+                                Content = AppUpdateService.LastError,
+                                CloseButtonText = L.Dialog_OK,
+                                XamlRoot = dialogRoot
+                            };
+                            await errDialog.WithAppTheme().ShowAsync();
+                        }
+                    }
+                }
+                finally
+                {
+                    AppUpdateService.StateChanged -= OnState;
                 }
             }
             catch (Exception ex)
             {
-                var dialog = new ContentDialog
+                var dialogRoot = this.XamlRoot ?? MainWindow.Instance?.Content?.XamlRoot;
+                if (dialogRoot != null)
                 {
-                    Title = L.Settings_CheckFailTitle,
-                    Content = string.Format(L.Settings_CheckFailFmt, ex.Message),
-                    CloseButtonText = L.Dialog_OK,
-                    XamlRoot = this.XamlRoot
-                };
-                await dialog.WithAppTheme().ShowAsync();
+                    var dialog = new ContentDialog
+                    {
+                        Title = L.Settings_CheckFailTitle,
+                        Content = string.Format(L.Settings_CheckFailFmt, ex.Message),
+                        CloseButtonText = L.Dialog_OK,
+                        XamlRoot = dialogRoot
+                    };
+                    await dialog.WithAppTheme().ShowAsync();
+                }
             }
             finally
             {
-                CheckAppUpdateButton.IsEnabled = true;
-                CheckAppUpdateButton.Content = L.Settings_CheckUpdateBtnText;
+                if (CheckAppUpdateButton != null)
+                {
+                    CheckAppUpdateButton.IsEnabled = true;
+                    CheckAppUpdateButton.Content = L.Settings_CheckUpdateBtnText;
+                }
             }
         }
 
@@ -1304,15 +1516,8 @@ namespace AnywhereWinUI.Views
                 await Task.Delay(500);
             }
 
-            // 确保无残留 sing-box 进程占用文件锁
-            try
-            {
-                foreach (var p in Process.GetProcessesByName("sing-box"))
-                {
-                    try { p.Kill(); } catch { }
-                }
-            }
-            catch { }
+            // 确保无残留本应用所属 sing-box 进程占用文件锁
+            CoreManager.KillOwnedOrphanedCoreProcesses();
 
             try
             {
@@ -1323,6 +1528,16 @@ namespace AnywhereWinUI.Views
                 }
 
                 File.Copy(filePath, targetPath, overwrite: true);
+                var sourceDir = Path.GetDirectoryName(filePath);
+                if (sourceDir != null && dir != null)
+                {
+                    var cronetSrc = Path.Combine(sourceDir, "libcronet.dll");
+                    if (File.Exists(cronetSrc))
+                    {
+                        try { File.Copy(cronetSrc, Path.Combine(dir, "libcronet.dll"), overwrite: true); } catch { }
+                    }
+                }
+                Services.CoreUpdateService.InvalidateVersionProbeCache();
 
                 RefreshCoreVersionUI();
 
@@ -1363,20 +1578,18 @@ namespace AnywhereWinUI.Views
                 await Task.Delay(500);
             }
 
-            try
-            {
-                foreach (var p in Process.GetProcessesByName("sing-box"))
-                {
-                    try { p.Kill(); } catch { }
-                }
-            }
-            catch { }
+            CoreManager.KillOwnedOrphanedCoreProcesses();
 
             try
             {
                 if (File.Exists(Services.CoreUpdateService.SingboxUserExePath))
                 {
                     File.Delete(Services.CoreUpdateService.SingboxUserExePath);
+                }
+                var userBakPath = Services.CoreUpdateService.SingboxUserExePath + ".bak";
+                if (File.Exists(userBakPath))
+                {
+                    try { File.Delete(userBakPath); } catch { }
                 }
                 if (File.Exists(Services.CoreUpdateService.BundledBackupExePath))
                 {
@@ -1386,6 +1599,7 @@ namespace AnywhereWinUI.Views
                     }
                     try { File.Delete(Services.CoreUpdateService.BundledBackupExePath); } catch { }
                 }
+                Services.CoreUpdateService.InvalidateVersionProbeCache();
 
                 RefreshCoreVersionUI();
 
@@ -1994,15 +2208,22 @@ namespace AnywhereWinUI.Views
 
         private async void TailscaleStateDirBrowse_Click(object sender, RoutedEventArgs e)
         {
-            var picker = new Microsoft.Windows.Storage.Pickers.FolderPicker(MainWindow.Instance!.AppWindow.Id)
+            try
             {
-                SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary
-            };
+                var picker = new Microsoft.Windows.Storage.Pickers.FolderPicker(MainWindow.Instance!.AppWindow.Id)
+                {
+                    SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary
+                };
 
-            var folder = await picker.PickSingleFolderAsync();
-            if (folder != null)
+                var folder = await picker.PickSingleFolderAsync();
+                if (folder != null)
+                {
+                    ViewModel.TailscaleStateDirectory = folder.Path;
+                }
+            }
+            catch (Exception ex)
             {
-                ViewModel.TailscaleStateDirectory = folder.Path;
+                Debug.WriteLine($"[SettingsPage] FolderPicker failed: {ex.Message}");
             }
         }
 

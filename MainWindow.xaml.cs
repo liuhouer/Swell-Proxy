@@ -10,7 +10,6 @@ using Microsoft.UI.Xaml.Controls;
 using WinUIEx;
 using AnywhereWinUI.Services;
 
-using Windows.ApplicationModel.DataTransfer;
 using AnywhereWinUI.ViewModels;
 
 namespace AnywhereWinUI
@@ -22,6 +21,8 @@ namespace AnywhereWinUI
         
         private readonly WindowManager _windowManager;
         private Helpers.SystemTrayManager? _trayManager;
+        private Controls.TrayPanelControl? _trayPanelControl;
+        private Flyout? _trayPanelFlyout;
         private Helpers.PaneMorphAnimator? _paneMorph;
         private bool _isHiddenToTray;
         public static bool IsVisibleToUser { get; private set; } = true;
@@ -74,7 +75,40 @@ namespace AnywhereWinUI
                 {
                     UpdateAppIcon();
                     UpdateMiniModeUI();
+                    if (!isRunning)
+                    {
+                        _trayManager?.UpdateTooltip(null);
+                    }
                 });
+            };
+
+            CoreManager.Instance.ActiveNodeChanged += (_, _) =>
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    UpdateMiniModeUI();
+                });
+            };
+
+            CoreManager.Instance.ModeStateChanged += (_, _) =>
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    UpdateMiniModeUI();
+                });
+            };
+
+            // NOTE: Tray tooltip speed is now refreshed ON DEMAND when the user hovers the tray icon
+            // (WM_MOUSEMOVE in SystemTrayManager), eliminating 1s UI-thread wakeups & Shell_NotifyIconW calls!
+
+            CoreManager.Instance.SystemProxyTampered += (s, result) =>
+            {
+                DispatcherQueue.TryEnqueue(() => ApplySystemProxyTamperBanner(result));
+            };
+
+            AppUpdateService.PendingUpdateReady += (s, versionTag) =>
+            {
+                DispatcherQueue.TryEnqueue(() => ShowAppUpdateReadyBanner(versionTag));
             };
 
             // Handle pane open/close to toggle header details visibility
@@ -209,6 +243,58 @@ namespace AnywhereWinUI
         public void HideOnboarding()
         {
             AppOnboardingHost.Visibility = Visibility.Collapsed;
+        }
+
+        private static string FormatTraySpeed(long bytesPerSec)
+        {
+            if (bytesPerSec < 1024) return $"{bytesPerSec} B/s";
+            if (bytesPerSec < 1024 * 1024) return $"{bytesPerSec / 1024.0:F1} KB/s";
+            if (bytesPerSec < 1024L * 1024 * 1024) return $"{bytesPerSec / (1024.0 * 1024.0):F1} MB/s";
+            return $"{bytesPerSec / (1024.0 * 1024.0 * 1024.0):F2} GB/s";
+        }
+
+        private void ApplySystemProxyTamperBanner(SystemProxyTamperResult result)
+        {
+            if (SystemProxyTamperInfoBar == null) return;
+
+            if (!result.IsTampered)
+            {
+                SystemProxyTamperInfoBar.IsOpen = false;
+                return;
+            }
+
+            SystemProxyTamperInfoBar.Title = Helpers.L.Dashboard_ProxyTamperedTitle;
+            SystemProxyTamperInfoBar.Message = result.Kind == SystemProxyTamperKind.DisabledByExternal
+                ? Helpers.L.Dashboard_ProxyDisabledMsg
+                : string.Format(Helpers.L.Dashboard_ProxyChangedMsgFmt, result.ActualServer, result.ExpectedServer);
+            if (RetakeSystemProxyButton != null)
+            {
+                RetakeSystemProxyButton.Content = Helpers.L.Dashboard_ProxyRetakeBtn;
+            }
+            SystemProxyTamperInfoBar.IsOpen = true;
+        }
+
+        private void RetakeSystemProxyButton_Click(object sender, RoutedEventArgs e)
+        {
+            CoreManager.Instance.RetakeSystemProxy();
+        }
+
+        private void ShowAppUpdateReadyBanner(string versionTag)
+        {
+            if (AppUpdateReadyInfoBar == null) return;
+            AppUpdateReadyInfoBar.Title = string.Format(Helpers.L.MainWindow_UpdateReadyTitleFmt, versionTag);
+            AppUpdateReadyInfoBar.Message = Helpers.L.MainWindow_UpdateReadyMsg;
+            if (RestartForUpdateButton != null)
+            {
+                RestartForUpdateButton.Content = Helpers.L.Settings_RestartNowBtn;
+            }
+            AppUpdateReadyInfoBar.IsOpen = true;
+        }
+
+        private async void RestartForUpdateButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (RestartForUpdateButton != null) RestartForUpdateButton.IsEnabled = false;
+            await AppUpdateService.ApplyPendingUpdateAndRestartAsync();
         }
 
         private void MainNav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
@@ -612,98 +698,39 @@ namespace AnywhereWinUI
                 DispatcherQueue,
                 CoreManager.Instance.IsRunning,
                 onOpenRequested: RestoreFromTray,
-                contextMenuFactory: () =>
+                contextMenuFactory: BuildTrayContextMenu,
+                dynamicTooltipProvider: () =>
                 {
-                    var flyout = new MenuFlyout();
+                    if (ViewModel.IsPrivacyLocked)
+                        return "Swell Proxy";
 
-                    var openItem = new MenuFlyoutItem
+                    if (!CoreManager.Instance.IsRunning)
+                        return null;
+
+                    var stats = CoreManager.Instance.LatestTrafficStats;
+                    string nodeName;
+                    if (AppSession.Instance.IsAutoNodeSelect)
                     {
-                        Text = L.Tray_ShowMainWindow,
-                        Icon = new FontIcon { Glyph = "\uE8A7" }
-                    };
-                    openItem.Click += (_, _) => RestoreFromTray();
-                    flyout.Items.Add(openItem);
-
-                    bool isLocked = ViewModel.IsPrivacyLocked;
-                    var privacyItem = new MenuFlyoutItem
+                        nodeName = $"{L.TrayPanel_AutoTitle} ({L.TrayPanel_AutoSubtitle})";
+                    }
+                    else
                     {
-                        Text = isLocked ? L.Tray_UnlockWindow : L.Tray_LockAndHide,
-                        Icon = new FontIcon { Glyph = isLocked ? "\uE785" : "\uE72E" }
-                    };
-                    privacyItem.Click += async (_, _) =>
+                        string selectedId = NodesManager.Instance.SelectedNodeId;
+                        nodeName = NodesManager.Instance.FindNode(selectedId)?.Name ?? "Swell Proxy";
+                    }
+                    if (nodeName.Length > 32) nodeName = nodeName[..31] + "…";
+                    return $"Swell Proxy · {nodeName}\n↑ {FormatTraySpeed(stats.UpSpeed)}  ↓ {FormatTraySpeed(stats.DownSpeed)}";
+                },
+                leftClickPanelFactory: () =>
+                {
+                    if (ViewModel.IsPrivacyLocked)
                     {
-                        if (ViewModel.IsPrivacyLocked)
-                        {
-                            RestoreFromTray();
-                        }
-                        else
-                        {
-                            await ViewModel.TogglePrivacyModeAsync();
-                        }
-                    };
-                    flyout.Items.Add(privacyItem);
-
-                var copyProxyItem = new MenuFlyoutItem { Text = "复制终端代理命令" };
-                copyProxyItem.Click += (_, _) =>
-                {
-                    int port = AppSession.Instance.MixedPort;
-                    string psCmd = $"$env:HTTP_PROXY=\"http://127.0.0.1:{port}\"; $env:HTTPS_PROXY=\"http://127.0.0.1:{port}\"";
-                    string bashCmd = $"export http_proxy=http://127.0.0.1:{port} https_proxy=http://127.0.0.1:{port}";
-                    string text = $"# PowerShell\r\n{psCmd}\r\n\r\n# Bash / WSL / Git Bash\r\n{bashCmd}";
-                    var pkg = new DataPackage();
-                    pkg.SetText(text);
-                    Clipboard.SetContent(pkg);
-                };
-                flyout.Items.Add(copyProxyItem);
-
-                flyout.Items.Add(new MenuFlyoutSeparator());
-
-                var currentMode = AppSession.Instance.RoutingMode;
-
-                var smartItem = new MenuFlyoutItem { Text = (currentMode == "smart" ? "✓ " : "") + "智能分流" };
-                smartItem.Click += async (_, _) => await SetRoutingModeFromTray("smart");
-                flyout.Items.Add(smartItem);
-
-                var globalItem = new MenuFlyoutItem { Text = (currentMode == "global" ? "✓ " : "") + "全局路由" };
-                globalItem.Click += async (_, _) => await SetRoutingModeFromTray("global");
-                flyout.Items.Add(globalItem);
-
-                var directItem = new MenuFlyoutItem { Text = (currentMode == "direct" ? "✓ " : "") + "直接连接" };
-                directItem.Click += async (_, _) => await SetRoutingModeFromTray("direct");
-                flyout.Items.Add(directItem);
-
-                if (CoreManager.Instance.IsRunning)
-                {
-                    var stopItem = new MenuFlyoutItem { Text = "关闭代理" };
-                    stopItem.Click += async (_, _) =>
-                    {
-                        if (CoreManager.Instance.IsRunning)
-                        {
-                            CoreManager.Instance.AppendLog("[系统] 通过托盘菜单关闭代理...");
-                            await CoreManager.Instance.StopAsync();
-                        }
-                    };
-                    flyout.Items.Add(stopItem);
-                }
-                else
-                {
-                    var startItem = new MenuFlyoutItem { Text = "打开代理" };
-                    startItem.Click += async (_, _) => await StartProxyFromTray();
-                    flyout.Items.Add(startItem);
-                }
-
-                flyout.Items.Add(new MenuFlyoutSeparator());
-
-                var exitItem = new MenuFlyoutItem
-                {
-                    Text = L.Tray_Exit,
-                    Icon = new FontIcon { Glyph = "\uE7E8" }
-                };
-                exitItem.Click += (_, _) => ExitApplication();
-                flyout.Items.Add(exitItem);
-
-                    return flyout;
-                });
+                        RestoreFromTray();
+                        return null;
+                    }
+                    return GetOrCreateTrayPanelFlyout();
+                },
+                onFlyoutIdleReclaim: OnTrayFlyoutIdleReclaim);
 
             UpdateAppIcon();
 
@@ -720,6 +747,319 @@ namespace AnywhereWinUI
                     ExitApplication();
                 }
             };
+        }
+
+        private void OnTrayPanelFlyoutOpening(object? sender, object e) => _trayPanelControl?.AttachAndRefresh();
+
+        private void OnTrayPanelFlyoutClosed(object? sender, object e) => _trayPanelControl?.DetachAndTrim();
+
+        private void ReleaseTrayPanelInstance()
+        {
+            if (_trayPanelControl != null)
+            {
+                try { _trayPanelControl.DetachAndTrim(); } catch { }
+                _trayPanelControl = null;
+            }
+
+            if (_trayPanelFlyout != null)
+            {
+                _trayPanelFlyout.Opening -= OnTrayPanelFlyoutOpening;
+                _trayPanelFlyout.Closed -= OnTrayPanelFlyoutClosed;
+                try { _trayPanelFlyout.Content = null; } catch { }
+                _trayPanelFlyout = null;
+            }
+        }
+
+        private void OnTrayFlyoutIdleReclaim()
+        {
+            // Release cached Flyout + TrayPanelControl XAML visual tree so their DirectComposition
+            // surfaces and WinRT RCWs can be collected together with the closed _flyoutHostWindow.
+            ReleaseTrayPanelInstance();
+
+            // If MainWindow is still hidden in the system tray, return GUI to EcoQoS hibernation
+            // and compact/trim the Working Set right back down to ~5 MB!
+            if (!IsVisibleToUser)
+            {
+                Helpers.ProcessPowerHelper.SetGuiHibernationMode(true);
+                ReleaseUiResources();
+            }
+        }
+
+        private Microsoft.UI.Xaml.Controls.Primitives.FlyoutBase GetOrCreateTrayPanelFlyout()
+        {
+            if (_trayPanelFlyout != null && _trayPanelControl != null)
+            {
+                return _trayPanelFlyout;
+            }
+
+            _trayPanelControl = new Controls.TrayPanelControl(
+                onCloseFlyout: () => _trayManager?.CloseFlyout(),
+                onOpenServersPage: OpenMainWindowToServers,
+                onOpenSettingsAbout: () => OpenMainWindowToSettings("About"),
+                onRequestTunAdminStartAsync: RequestTunAdminStartFromTrayAsync);
+
+            var presenterStyle = new Style(typeof(FlyoutPresenter));
+            presenterStyle.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(0)));
+            presenterStyle.Setters.Add(new Setter(FrameworkElement.MinWidthProperty, 328.0));
+            presenterStyle.Setters.Add(new Setter(FrameworkElement.MaxWidthProperty, 328.0));
+            presenterStyle.Setters.Add(new Setter(FrameworkElement.MaxHeightProperty, 680.0));
+            // Match WinUI 3 OverlayCornerRadius (8px) & SurfaceStrokeColorFlyoutBrush per Fluent 2 flyout spec
+            presenterStyle.Setters.Add(new Setter(Control.CornerRadiusProperty, new CornerRadius(8)));
+            presenterStyle.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
+            if (Application.Current.Resources.TryGetValue("SurfaceStrokeColorFlyoutBrush", out var strokeObj) && strokeObj is Microsoft.UI.Xaml.Media.Brush strokeBrush)
+            {
+                presenterStyle.Setters.Add(new Setter(Control.BorderBrushProperty, strokeBrush));
+            }
+            presenterStyle.Setters.Add(new Setter(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Disabled));
+
+            _trayPanelFlyout = new Flyout
+            {
+                Content = _trayPanelControl,
+                FlyoutPresenterStyle = presenterStyle,
+                Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Top,
+                ShouldConstrainToRootBounds = false
+            };
+
+            _trayPanelFlyout.Opening += OnTrayPanelFlyoutOpening;
+            _trayPanelFlyout.Closed += OnTrayPanelFlyoutClosed;
+
+            return _trayPanelFlyout;
+        }
+
+        private Microsoft.UI.Xaml.Controls.Primitives.FlyoutBase BuildTrayContextMenu()
+        {
+            var flyout = new MenuFlyout();
+
+            var openItem = new MenuFlyoutItem
+            {
+                Text = L.Tray_ShowMainWindow,
+                Icon = new FontIcon { Glyph = "\uE8A7" }
+            };
+            openItem.Click += (_, _) => RestoreFromTray();
+            flyout.Items.Add(openItem);
+
+            bool isLocked = ViewModel.IsPrivacyLocked;
+            var privacyItem = new MenuFlyoutItem
+            {
+                Text = isLocked ? L.Tray_UnlockWindow : L.Tray_LockAndHide,
+                Icon = new FontIcon { Glyph = isLocked ? "\uE785" : "\uE72E" }
+            };
+            privacyItem.Click += async (_, _) => await TogglePrivacyFromTrayAsync();
+            flyout.Items.Add(privacyItem);
+
+            flyout.Items.Add(new MenuFlyoutSeparator());
+
+            var exitItem = new MenuFlyoutItem
+            {
+                Text = L.Tray_Exit,
+                Icon = new FontIcon { Glyph = "\uE7E8" }
+            };
+            exitItem.Click += (_, _) => ExitApplication();
+            flyout.Items.Add(exitItem);
+
+            return flyout;
+        }
+
+        private async Task TogglePrivacyFromTrayAsync()
+        {
+            if (ViewModel.IsPrivacyLocked)
+            {
+                RestoreFromTray();
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(AppSession.Instance.PrivacyPassword))
+                {
+                    RestoreFromTray();
+                }
+                await ViewModel.TogglePrivacyModeAsync();
+            }
+        }
+
+        private void OpenMainWindowToServers()
+        {
+            RestoreFromTray();
+            if (_isMiniMode) SetMiniMode(false);
+            if (!ViewModel.IsPrivacyLocked && ServersNavItem != null)
+            {
+                MainNav.SelectedItem = ServersNavItem;
+            }
+        }
+
+        private void OpenMainWindowToSettings(string? categoryTag = null)
+        {
+            RestoreFromTray();
+            if (_isMiniMode) SetMiniMode(false);
+            if (ViewModel.IsPrivacyLocked) return;
+
+            if (SettingsNavItem != null)
+            {
+                MainNav.SelectedItem = SettingsNavItem;
+            }
+            if (ContentFrame.CurrentSourcePageType != typeof(Views.SettingsPage))
+            {
+                ContentFrame.Navigate(typeof(Views.SettingsPage));
+            }
+            if (!string.IsNullOrEmpty(categoryTag) && ContentFrame.Content is Views.SettingsPage settingsPage)
+            {
+                settingsPage.SelectCategory(categoryTag);
+            }
+        }
+
+        private async Task ToggleCoreFromTrayAsync()
+        {
+            if (CoreManager.Instance.IsRunning)
+            {
+                await CoreManager.Instance.StopAsync();
+                return;
+            }
+
+            var allNodes = NodesManager.Instance.GetNodesSnapshot();
+            if (string.IsNullOrEmpty(NodesManager.Instance.SelectedNodeId) && allNodes.Count > 0)
+            {
+                NodesManager.Instance.SelectedNodeId = allNodes[0].Id;
+                NodesManager.Instance.Save();
+            }
+
+            var node = allNodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+            bool isCustom = CustomConfigService.IsCustomNode(node);
+            bool needsAdmin = (AppSession.Instance.EnableTunMode && !isCustom && !AdminHelper.IsAdministrator())
+                           || CustomConfigService.RequiresTunAdmin(node);
+
+            if (needsAdmin)
+            {
+                await RequestTunAdminStartFromTrayAsync();
+                return;
+            }
+
+            if (node == null && allNodes.Count == 0)
+            {
+                OpenMainWindowToServers();
+                return;
+            }
+
+            string configJson = await ConfigBuilder.BuildAsync(node);
+            await CoreManager.Instance.StartAsync(configJson);
+        }
+
+        private async Task RequestTunAdminStartFromTrayAsync()
+        {
+            RestoreFromTray();
+            if (_isMiniMode) SetMiniMode(false);
+
+            await Task.Delay(120);
+            var xamlRoot = this.Content?.XamlRoot;
+            if (xamlRoot == null) return;
+
+            var node = NodesManager.Instance.GetNodesSnapshot().Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+            bool needsCustomTunAdmin = CustomConfigService.RequiresTunAdmin(node);
+
+            var dialog = new ContentDialog
+            {
+                Title = L.Tun_AdminRequiredTitle,
+                Content = L.Tun_AdminRequiredMsg,
+                PrimaryButtonText = L.Tun_AdminConfirmBtn,
+                CloseButtonText = L.Dialog_Cancel,
+                XamlRoot = xamlRoot
+            };
+
+            var res = await dialog.WithAppTheme().ShowAsync();
+            if (res != ContentDialogResult.Primary)
+                return;
+
+            if (CoreManager.Instance.IsRunning)
+            {
+                await CoreManager.Instance.StopAsync();
+            }
+
+            string arg = needsCustomTunAdmin
+                ? "--auto-start-proxy"
+                : (AppSession.Instance.ProxyModeIndex == 3 ? "--tun-system-start" : "--tun-start");
+            AdminHelper.RestartAsAdmin(arg);
+        }
+
+        private async Task ToggleTunFromTrayAsync(bool enableTun)
+        {
+            var session = AppSession.Instance;
+            bool keepSysProxy = session.EnableSystemProxy;
+            int targetModeIndex = enableTun
+                ? (keepSysProxy ? 3 : 1)
+                : (keepSysProxy ? 0 : 2);
+
+            if (!enableTun)
+            {
+                session.ProxyModeIndex = targetModeIndex;
+                LocalSettingsHelper.SetValue("proxyModeIndex", targetModeIndex);
+                LocalSettingsHelper.SetValue("enableTunMode", false);
+                CoreManager.Instance.NotifyModeStateChanged();
+
+                if (CoreManager.Instance.IsRunning)
+                {
+                    var node = NodesManager.Instance.GetNodesSnapshot().Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                    string configJson = await ConfigBuilder.BuildAsync(node);
+                    await CoreManager.Instance.StartAsync(configJson);
+                }
+                return;
+            }
+
+            if (AdminHelper.IsAdministrator())
+            {
+                session.ProxyModeIndex = targetModeIndex;
+                LocalSettingsHelper.SetValue("proxyModeIndex", targetModeIndex);
+                LocalSettingsHelper.SetValue("enableTunMode", true);
+                CoreManager.Instance.NotifyModeStateChanged();
+
+                if (CoreManager.Instance.IsRunning)
+                {
+                    var node = NodesManager.Instance.GetNodesSnapshot().Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                    string configJson = await ConfigBuilder.BuildAsync(node);
+                    await CoreManager.Instance.StartAsync(configJson);
+                }
+                return;
+            }
+
+            // Not elevated yet — show UAC prompt on MainWindow
+            RestoreFromTray();
+            if (_isMiniMode) SetMiniMode(false);
+            await Task.Delay(120);
+
+            var xamlRoot = this.Content?.XamlRoot;
+            if (xamlRoot == null) return;
+
+            var dialog = new ContentDialog
+            {
+                Title = L.Tun_AdminRequiredTitle,
+                Content = L.Tun_AdminRequiredMsg,
+                PrimaryButtonText = L.Tun_AdminConfirmBtn,
+                CloseButtonText = L.Dialog_Cancel,
+                XamlRoot = xamlRoot
+            };
+
+            var res = await dialog.WithAppTheme().ShowAsync();
+            if (res != ContentDialogResult.Primary)
+                return;
+
+            bool wasRunning = CoreManager.Instance.IsRunning;
+            if (wasRunning)
+            {
+                await CoreManager.Instance.StopAsync();
+            }
+
+            int prevIndex = session.ProxyModeIndex;
+            session.ProxyModeIndex = targetModeIndex;
+            LocalSettingsHelper.SetValue("proxyModeIndex", targetModeIndex);
+            LocalSettingsHelper.SetValue("enableTunMode", true);
+
+            string arg = targetModeIndex == 3
+                ? (wasRunning ? "--tun-system-start" : "--tun-system")
+                : (wasRunning ? "--tun-start" : "--tun");
+            if (!AdminHelper.RestartAsAdmin(arg))
+            {
+                session.ProxyModeIndex = prevIndex;
+                LocalSettingsHelper.SetValue("proxyModeIndex", prevIndex);
+                LocalSettingsHelper.SetValue("enableTunMode", prevIndex == 1 || prevIndex == 3);
+                CoreManager.Instance.NotifyModeStateChanged();
+            }
         }
 
         private async Task SetRoutingModeFromTray(string mode)
@@ -884,12 +1224,22 @@ namespace AnywhereWinUI
         {
             if (_isHiddenToTray) return;
 
+            if (ViewModel.IsPrivacyLocked)
+            {
+                _trayManager?.CloseFlyout();
+                _trayManager?.UpdateTooltip("Swell Proxy");
+            }
+
             _trayManager?.EnsureVisible();
             _isHiddenToTray = true;
             IsVisibleToUser = false;
             VisibilityToUserChanged?.Invoke(this, false);
             SetShownInSwitchersSafe(false);
             AppWindow.Hide();
+
+            // Detach DWM Mica / Acrylic backdrop while hidden so Desktop Window Manager & Composition
+            // release backdrop surfaces and stop sampling desktop wallpaper behind a hidden HWND
+            try { this.SystemBackdrop = null; } catch { }
 
             // Evict inactive cached pages from ContentFrame before trimming working set
             try
@@ -900,17 +1250,23 @@ namespace AnywhereWinUI
             }
             catch { }
 
-            // BUG-12 fix: 不再 collapse 根视觉树，避免触发全局 Unloaded 和动画关闭异常
-            // OS 在 Hide() 后会自动释放 GPU 资源，无需手动干预。
+            // Enable Windows EcoQoS (Efficiency Mode + IgnoreTimerResolution) on the GUI process ONLY
+            // (CoreManager explicitly exempts sing-box / shoes so proxy throughput & latency are untouched!)
+            Helpers.ProcessPowerHelper.SetGuiHibernationMode(true);
+
             ReleaseUiResources();
         }
 
         public void RestoreFromTray()
         {
+            // Exit EcoQoS BEFORE showing the window so wakeup & animations run at full 120fps speed
+            Helpers.ProcessPowerHelper.SetGuiHibernationMode(false);
+
             if (!_isHiddenToTray)
             {
                 if (!AppWindow.IsVisible)
                 {
+                    if (this.SystemBackdrop == null) SetBackdrop(_activeBackdrop);
                     IsVisibleToUser = true;
                     VisibilityToUserChanged?.Invoke(this, true);
                     SetShownInSwitchersSafe(true);
@@ -922,9 +1278,9 @@ namespace AnywhereWinUI
             }
 
             _isHiddenToTray = false;
+            if (this.SystemBackdrop == null) SetBackdrop(_activeBackdrop);
             IsVisibleToUser = true;
             VisibilityToUserChanged?.Invoke(this, true);
-            // BUG-12 fix: 对应删除了 HideToTray 中的 Collapsed，此处不再需要 restore Visibility
             SetShownInSwitchersSafe(true);
             AppWindow.Show();
             Activate();
@@ -938,22 +1294,20 @@ namespace AnywhereWinUI
             {
                 try
                 {
-                    // Allow queued UI cleanup callbacks (Logs/Traffic/Connections/Frame cache eviction)
-                    // to finish releasing WinRT XAML RCWs before running two-pass GC + working-set trim.
-                    await Task.Delay(150);
+                    // Allow queued UI cleanup callbacks (Logs/Traffic/Connections/Win2D/Frame eviction)
+                    // to finish releasing WinRT XAML & Direct2D RCWs before compacting GC & trimming working set.
+                    await Task.Delay(200);
+
+                    try { Microsoft.Graphics.Canvas.CanvasDevice.GetSharedDevice()?.Trim(); } catch { }
 
                     GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: true, compacting: false);
                     GC.WaitForPendingFinalizers();
 
-                    // Compact LOH in the second pass — subscription/JSON paths
-                    // routinely allocate >85KB buffers that pin into LOH and never
-                    // compact under default settings.
                     System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
                         System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
                     GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
 
-                    using var process = Process.GetCurrentProcess();
-                    NativeMethods.SetProcessWorkingSetSize(process.Handle, (IntPtr)(-1), (IntPtr)(-1));
+                    Helpers.ProcessPowerHelper.TrimWorkingSet();
                 }
                 catch (Exception ex)
                 {
@@ -1307,10 +1661,22 @@ namespace AnywhereWinUI
             catch { }
         }
 
+        public void StartSilentlyInTray()
+        {
+            HideToTray();
+        }
+
         private async void ExitApplication()
         {
             // Stop backend engine core completely
             await CoreManager.Instance.StopAsync();
+
+            try
+            {
+                var trafficVm = ((App)Application.Current).Services.GetService(typeof(TrafficViewModel)) as TrafficViewModel;
+                trafficVm?.FlushPendingToDisk();
+            }
+            catch { }
 
             // Fire shutdown trigger so plugins can clean up
             await AnywhereWinUI.Plugins.PluginManager.Instance.FireAsync(
@@ -1343,52 +1709,18 @@ namespace AnywhereWinUI
 
         private async void MiniStartStopButton_Click(object sender, RoutedEventArgs e)
         {
-            if (CoreManager.Instance.IsRunning)
+            try
             {
-                await CoreManager.Instance.StopAsync();
+                await ToggleCoreFromTrayAsync();
             }
-            else
+            catch
             {
-                var activeNode = AnywhereWinUI.Services.NodesManager.Instance.Nodes.Find(n => n.Id == AnywhereWinUI.Services.NodesManager.Instance.SelectedNodeId);
-                bool needsAdmin = (AppSession.Instance.EnableTunMode && !AnywhereWinUI.Services.CustomConfigService.IsCustomNode(activeNode) && !AnywhereWinUI.Helpers.AdminHelper.IsAdministrator())
-                               || AnywhereWinUI.Services.CustomConfigService.RequiresTunAdmin(activeNode);
-
-                if (needsAdmin)
-                {
-                    MiniStartStopButton.IsChecked = false;
-                    SetMiniMode(false); // Expand to full mode
-                    // Find DashboardViewModel and trigger TUN toggle
-                    var dashboardVm = ((App)Application.Current).Services.GetService(typeof(DashboardViewModel)) as DashboardViewModel;
-                    if (dashboardVm != null)
-                    {
-                        // Set the selected mode in navigation to Dashboard to show the dialog
-                        MainNav.SelectedItem = DashboardNavItem;
-                        // The ToggleCoreAsync logic in DashboardViewModel will handle the prompt
-                        if (dashboardVm.ToggleCoreCommand.CanExecute(null))
-                        {
-                            dashboardVm.ToggleCoreCommand.Execute(null);
-                        }
-                    }
-                    return;
-                }
-
-                try
-                {
-                    if (activeNode != null)
-                    {
-                        var config = await AnywhereWinUI.Services.ConfigBuilder.BuildAsync(activeNode);
-                        bool success = await CoreManager.Instance.StartAsync(config);
-                        if (!success)
-                        {
-                            MiniStartStopButton.IsChecked = false;
-                            // Optionally show error to user in mini mode
-                        }
-                    }
-                }
-                catch
-                {
-                    MiniStartStopButton.IsChecked = false;
-                }
+                // Handled inside ToggleCoreFromTrayAsync / CoreManager
+            }
+            finally
+            {
+                MiniStartStopButton.IsChecked = CoreManager.Instance.IsRunning;
+                UpdateMiniModeUI();
             }
         }
 
@@ -1449,8 +1781,10 @@ namespace AnywhereWinUI
         {
             if (!_isMiniMode) return;
             
-            var activeNode = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
-            var nodeName = activeNode?.Name ?? L.Common_NoNodeSelected;
+            var activeNode = NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId);
+            var nodeName = AppSession.Instance.IsAutoNodeSelect
+                ? $"{L.TrayPanel_AutoTitle} ({L.TrayPanel_AutoSubtitle})"
+                : (activeNode?.Name ?? L.Common_NoNodeSelected);
             MiniServerNameText.Text = nodeName;
 
             string proxyModeText = AppSession.Instance.ProxyModeIndex switch
@@ -1473,29 +1807,28 @@ namespace AnywhereWinUI
             bool isRunning = CoreManager.Instance.IsRunning;
             MiniStartStopButton.IsChecked = isRunning;
             
+            bool isDark = ContentDialogExtensions.IsElementDark(MiniModeGrid);
             string pingText = isRunning ? L.Common_Connected : L.Common_Disconnected;
-            Microsoft.UI.Xaml.Media.Brush statusBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(Colors.Gray);
+            Microsoft.UI.Xaml.Media.Brush statusBrush = ContentDialogExtensions.LookupThemeBrush(
+                "TextFillColorSecondaryBrush", isDark, Colors.Gray);
 
             if (isRunning)
             {
                 var serversVm = ((App)Application.Current).Services.GetService(typeof(ServersViewModel)) as ServersViewModel;
-                var serverItem = serversVm?.AllServers != null ? System.Linq.Enumerable.FirstOrDefault(serversVm.AllServers, s => s.Id == NodesManager.Instance.SelectedNodeId) : null;
+                var serverItem = (!AppSession.Instance.IsAutoNodeSelect && serversVm?.AllServers != null)
+                    ? System.Linq.Enumerable.FirstOrDefault(serversVm.AllServers, s => s.Id == NodesManager.Instance.SelectedNodeId)
+                    : null;
                 
                 if (serverItem != null && serverItem.LatencyMs is > 0)
                 {
                     pingText = serverItem.PingText;
-                    statusBrush = serverItem.PingColor ?? new Microsoft.UI.Xaml.Media.SolidColorBrush(Colors.Green);
+                    statusBrush = serverItem.PingColor ?? ContentDialogExtensions.LookupThemeBrush(
+                        "SystemFillColorSuccessBrush", isDark, Colors.Green);
                 }
                 else
                 {
-                    if (Application.Current.Resources.TryGetValue("StateSuccessBrush", out var resBrush) && resBrush is Microsoft.UI.Xaml.Media.Brush brush)
-                    {
-                        statusBrush = brush;
-                    }
-                    else
-                    {
-                        statusBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(Colors.Green);
-                    }
+                    statusBrush = ContentDialogExtensions.LookupThemeBrush(
+                        "SystemFillColorSuccessBrush", isDark, Colors.Green);
                 }
             }
             

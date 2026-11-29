@@ -15,6 +15,8 @@ namespace AnywhereWinUI.ViewModels
         public event EventHandler? PrivacyLocked;
 
         private readonly DispatcherQueue? _dispatcherQueue;
+        private int _failedUnlockAttempts;
+        private DateTime _unlockCooldownUntilUtc = DateTime.MinValue;
 
         [ObservableProperty]
         private bool _isPrivacyLocked;
@@ -36,6 +38,9 @@ namespace AnywhereWinUI.ViewModels
         [ObservableProperty]
         private string _updateBannerText = "";
 
+        private int _isCheckingUpdates;
+        private DateTime _lastUpdateCheckUtc = DateTime.MinValue;
+
         public MainViewModel()
         {
             // Cache UI dispatcher at construction time — after await, GetForCurrentThread() is often null.
@@ -43,28 +48,60 @@ namespace AnywhereWinUI.ViewModels
                                ?? MainWindow.Instance?.DispatcherQueue;
 
             var session = AppSession.Instance;
-            if (session.IsPrivacyModeActive && !string.IsNullOrEmpty(session.PrivacyPassword))
+            if (session.IsPrivacyModeActive && !string.IsNullOrWhiteSpace(session.PrivacyPassword))
             {
                 IsPrivacyLocked = true;
             }
 
-            // Background check for app updates on startup
-            _ = CheckForUpdatesAsync();
+            // Re-check once through the proxy if startup direct check ran before proxy was connected
+            CoreManager.Instance.RunningChanged += (_, isRunning) =>
+            {
+                if (isRunning && AvailableUpdate == null && (DateTime.UtcNow - _lastUpdateCheckUtc).TotalSeconds >= 10)
+                {
+                    _ = CheckForUpdatesAsync(delayMs: 1500);
+                }
+            };
+
+            // Background check for app updates on startup + periodic check for long-running tray sessions
+            _ = CheckForUpdatesAsync(delayMs: 2000);
+            _ = RunPeriodicUpdateCheckLoopAsync();
         }
 
-        private async Task CheckForUpdatesAsync()
+        private async Task RunPeriodicUpdateCheckLoopAsync()
         {
+            using var timer = new PeriodicTimer(TimeSpan.FromHours(6));
+            while (await timer.WaitForNextTickAsync())
+            {
+                if (AvailableUpdate == null && !AppUpdateService.HasPendingUpdate)
+                {
+                    await CheckForUpdatesAsync(delayMs: 0);
+                }
+            }
+        }
+
+        private async Task CheckForUpdatesAsync(int delayMs = 0)
+        {
+            if (Interlocked.CompareExchange(ref _isCheckingUpdates, 1, 0) != 0)
+                return;
+
             try
             {
-                // Delay slightly to not block startup
-                await Task.Delay(2000);
+                if (delayMs > 0)
+                {
+                    await Task.Delay(delayMs);
+                }
 
+                _lastUpdateCheckUtc = DateTime.UtcNow;
                 var updater = new AppUpdateService();
-                var proxyUrl = CoreManager.Instance.IsRunning ? $"socks5://127.0.0.1:{AppSession.Instance.MixedPort}" : null;
+                var proxyUrl = CoreManager.Instance.IsRunning && AppSession.Instance.EffectiveHttpProxyPort is int p && p > 0
+                    ? $"http://127.0.0.1:{p}"
+                    : null;
                 var info = await updater.CheckAsync(proxyUrl, CancellationToken.None);
 
                 if (info != null)
                 {
+                    AppUpdateService.SetAvailableUpdate(info);
+
                     void Apply()
                     {
                         AvailableUpdate = info;
@@ -83,6 +120,10 @@ namespace AnywhereWinUI.ViewModels
             {
                 // Silent fail for background check
             }
+            finally
+            {
+                Interlocked.Exchange(ref _isCheckingUpdates, 0);
+            }
         }
 
         partial void OnIsPrivacyLockedChanged(bool value)
@@ -100,17 +141,21 @@ namespace AnywhereWinUI.ViewModels
                 return;
             }
 
-            if (string.IsNullOrEmpty(session.PrivacyPassword))
+            if (string.IsNullOrWhiteSpace(session.PrivacyPassword))
             {
                 // The MainWindow handles the dialog since there's no DialogService
                 if (MainWindow.Instance != null)
                 {
                     var newPwd = await MainWindow.Instance.ShowSetPasswordDialogAsync();
-                    if (string.IsNullOrEmpty(newPwd)) return;
+                    if (string.IsNullOrWhiteSpace(newPwd)) return;
 
                     var hashed = PrivacyPasswordHelper.Hash(newPwd);
                     session.PrivacyPassword = hashed;
                     LocalSettingsHelper.SetValue("privacyPassword", hashed);
+                }
+                else
+                {
+                    return;
                 }
             }
 
@@ -122,9 +167,15 @@ namespace AnywhereWinUI.ViewModels
 
         public bool Unlock(string password)
         {
+            if (DateTime.UtcNow < _unlockCooldownUntilUtc)
+                return false;
+
             var session = AppSession.Instance;
             if (PrivacyPasswordHelper.Verify(password, session.PrivacyPassword))
             {
+                _failedUnlockAttempts = 0;
+                _unlockCooldownUntilUtc = DateTime.MinValue;
+
                 // If still legacy plaintext (edge case), migrate on successful unlock
                 if (!PrivacyPasswordHelper.IsHashed(session.PrivacyPassword))
                 {
@@ -135,6 +186,13 @@ namespace AnywhereWinUI.ViewModels
 
                 IsPrivacyLocked = false;
                 return true;
+            }
+
+            _failedUnlockAttempts++;
+            if (_failedUnlockAttempts >= 5)
+            {
+                _unlockCooldownUntilUtc = DateTime.UtcNow.AddSeconds(15);
+                _failedUnlockAttempts = 0;
             }
             return false;
         }

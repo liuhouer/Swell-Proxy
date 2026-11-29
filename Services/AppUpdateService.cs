@@ -14,11 +14,25 @@ using AnywhereWinUI.Models;
 
 namespace AnywhereWinUI.Services
 {
+    public enum AppUpdateStage
+    {
+        Idle,
+        Available,
+        Downloading,
+        Installing,
+        Ready,
+        Failed,
+        Restarting
+    }
+
     public sealed class AppUpdateService
     {
         private const string ReleaseApiUrl = "https://api.github.com/repos/yaog6700-bit/Swell-Proxy/releases/latest";
         private const string AppExeName     = "Swell Proxy.exe";
         private const string UpdaterExeName = "Swell.Updater.exe";
+
+        private static readonly object _stateLock = new();
+        private static CancellationTokenSource? _downloadCts;
 
         public static Version CurrentVersion
         {
@@ -34,6 +48,223 @@ namespace AnywhereWinUI.Services
                     return new Version(0, 0, 0, 0);
                 }
             }
+        }
+
+        public static AppUpdateStage CurrentStage { get; private set; } = AppUpdateStage.Idle;
+        public static UpdateInfo? AvailableInfo { get; private set; }
+        public static int DownloadPercent { get; private set; } = -1;
+        public static string? LastError { get; private set; }
+
+        public static UpdateStaging? PendingStaging { get; private set; }
+        public static string? PendingVersionTag { get; private set; }
+        public static bool HasPendingUpdate => PendingStaging != null;
+
+        public static event EventHandler<string>? PendingUpdateReady;
+        public static event EventHandler? StateChanged;
+
+        public static void SetAvailableUpdate(UpdateInfo info)
+        {
+            if (info == null) return;
+            bool changed = false;
+            lock (_stateLock)
+            {
+                AvailableInfo = info;
+                if (CurrentStage == AppUpdateStage.Idle)
+                {
+                    CurrentStage = AppUpdateStage.Available;
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                StateChanged?.Invoke(null, EventArgs.Empty);
+            }
+        }
+
+        public static void MarkPendingUpdateReady(string versionTag, UpdateStaging staging)
+        {
+            lock (_stateLock)
+            {
+                PendingVersionTag = versionTag;
+                PendingStaging = staging;
+                DownloadPercent = 100;
+                LastError = null;
+                CurrentStage = AppUpdateStage.Ready;
+            }
+            PendingUpdateReady?.Invoke(null, versionTag);
+            StateChanged?.Invoke(null, EventArgs.Empty);
+        }
+
+        public static void StartBackgroundDownload(UpdateInfo? info = null)
+        {
+            UpdateInfo? targetInfo;
+            CancellationTokenSource cts;
+            lock (_stateLock)
+            {
+                if (CurrentStage is AppUpdateStage.Downloading or AppUpdateStage.Installing or AppUpdateStage.Restarting or AppUpdateStage.Ready)
+                    return;
+
+                if (info != null)
+                    AvailableInfo = info;
+
+                targetInfo = AvailableInfo;
+                if (targetInfo == null)
+                    return;
+
+                _downloadCts?.Cancel();
+                _downloadCts?.Dispose();
+                cts = new CancellationTokenSource();
+                _downloadCts = cts;
+
+                CurrentStage = AppUpdateStage.Downloading;
+                DownloadPercent = 0;
+                LastError = null;
+            }
+
+            StateChanged?.Invoke(null, EventArgs.Empty);
+
+            _ = Task.Run(async () =>
+            {
+                var token = cts.Token;
+                var updater = new AppUpdateService();
+                string? proxyUrl = CoreManager.Instance.IsRunning && AppSession.Instance.EffectiveHttpProxyPort is int p && p > 0
+                    ? $"http://127.0.0.1:{p}"
+                    : null;
+
+                int lastReportedPct = 0;
+                var progress = new Progress<ProgressDialogUpdate>(msg =>
+                {
+                    if (token.IsCancellationRequested) return;
+                    bool shouldNotify = false;
+                    lock (_stateLock)
+                    {
+                        if (CurrentStage is not (AppUpdateStage.Downloading or AppUpdateStage.Installing))
+                            return;
+
+                        if (msg.PercentComplete.HasValue)
+                        {
+                            int pct = Math.Clamp((int)Math.Round(msg.PercentComplete.Value), 0, 100);
+                            if (pct >= 100 && CurrentStage == AppUpdateStage.Downloading)
+                            {
+                                DownloadPercent = 100;
+                                CurrentStage = AppUpdateStage.Installing;
+                                shouldNotify = true;
+                            }
+                            else if (pct != lastReportedPct)
+                            {
+                                lastReportedPct = pct;
+                                DownloadPercent = pct;
+                                shouldNotify = true;
+                            }
+                        }
+                        else if (!string.IsNullOrEmpty(msg.StatusText) &&
+                                 DownloadPercent >= 100 &&
+                                 CurrentStage != AppUpdateStage.Installing)
+                        {
+                            CurrentStage = AppUpdateStage.Installing;
+                            shouldNotify = true;
+                        }
+                    }
+
+                    if (shouldNotify)
+                    {
+                        StateChanged?.Invoke(null, EventArgs.Empty);
+                    }
+                });
+
+                try
+                {
+                    var staging = await updater.DownloadVerifyAndExtractAsync(targetInfo, proxyUrl, progress, token).ConfigureAwait(false);
+                    MarkPendingUpdateReady(targetInfo.TagName, staging);
+                }
+                catch (OperationCanceledException)
+                {
+                    lock (_stateLock)
+                    {
+                        if (ReferenceEquals(_downloadCts, cts))
+                        {
+                            CurrentStage = AvailableInfo != null ? AppUpdateStage.Available : AppUpdateStage.Idle;
+                            DownloadPercent = -1;
+                            LastError = null;
+                        }
+                    }
+                    StateChanged?.Invoke(null, EventArgs.Empty);
+                }
+                catch (Exception ex)
+                {
+                    lock (_stateLock)
+                    {
+                        if (ReferenceEquals(_downloadCts, cts))
+                        {
+                            CurrentStage = AppUpdateStage.Failed;
+                            DownloadPercent = -1;
+                            LastError = ex.Message;
+                        }
+                    }
+                    StateChanged?.Invoke(null, EventArgs.Empty);
+                }
+            });
+        }
+
+        public static void CancelBackgroundDownload()
+        {
+            CancellationTokenSource? ctsToCancel = null;
+            lock (_stateLock)
+            {
+                if (CurrentStage == AppUpdateStage.Downloading)
+                {
+                    ctsToCancel = _downloadCts;
+                    _downloadCts = null;
+                    CurrentStage = AvailableInfo != null ? AppUpdateStage.Available : AppUpdateStage.Idle;
+                    DownloadPercent = -1;
+                    LastError = null;
+                }
+            }
+
+            try { ctsToCancel?.Cancel(); } catch { }
+            try { ctsToCancel?.Dispose(); } catch { }
+            if (ctsToCancel != null)
+            {
+                StateChanged?.Invoke(null, EventArgs.Empty);
+            }
+        }
+
+        public static async Task ApplyPendingUpdateAndRestartAsync()
+        {
+            if (PendingStaging == null)
+                return;
+
+            lock (_stateLock)
+            {
+                CurrentStage = AppUpdateStage.Restarting;
+            }
+            StateChanged?.Invoke(null, EventArgs.Empty);
+
+            var staging = PendingStaging;
+            bool wasRunning = CoreManager.Instance.IsRunning;
+            string launchArgs = string.Empty;
+            if (wasRunning)
+            {
+                var activeNode = NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId);
+                bool customNeedsAdmin = CustomConfigService.RequiresTunAdmin(activeNode) ||
+                                        (CustomConfigService.IsCustomNode(activeNode) &&
+                                         AdminHelper.IsAdministrator() &&
+                                         AppSession.Instance.ActiveCustomHasTun);
+                launchArgs = AppSession.Instance.ProxyModeIndex switch
+                {
+                    3 => "--tun-system-start",
+                    1 => "--tun-start",
+                    _ => customNeedsAdmin ? "--auto-start-proxy --require-admin" : "--auto-start-proxy"
+                };
+                await CoreManager.Instance.StopAsync();
+            }
+
+            try { await Plugins.PluginManager.Instance.FireAsync(Plugins.PluginTrigger.OnShutdown); } catch { }
+            try { MainWindow.Instance?.DisposeTrayForRestart(); } catch { }
+            try { App.ReleaseSingleInstanceMutex(); } catch { }
+
+            new AppUpdateService().LaunchUpdater(staging, launchArgs);
+            Environment.Exit(0);
         }
 
         private static string UpdatesDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SwellProxy", "Updates");
@@ -182,7 +413,7 @@ namespace AnywhereWinUI.Services
             return new UpdateStaging(extractDir, stagedRunner, installDir, info.NewVersion);
         }
 
-        public void LaunchUpdater(UpdateStaging staging)
+        public void LaunchUpdater(UpdateStaging staging, string? launchArgs = null)
         {
             var psi = new ProcessStartInfo
             {
@@ -194,8 +425,12 @@ namespace AnywhereWinUI.Services
             psi.ArgumentList.Add($"--extracted-dir={staging.ExtractedDir}");
             psi.ArgumentList.Add($"--install-dir={staging.InstallDir}");
             psi.ArgumentList.Add($"--launch-after={AppExeName}");
+            if (!string.IsNullOrWhiteSpace(launchArgs))
+            {
+                psi.ArgumentList.Add($"--launch-args={launchArgs}");
+            }
 
-            Process.Start(psi);
+            using var started = Process.Start(psi);
         }
 
         public void CleanupOldStagingDirs()

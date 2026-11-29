@@ -48,6 +48,7 @@ namespace AnywhereWinUI.ViewModels
 
             AppSession.Instance.RoutingMode = newMode;
             LocalSettingsHelper.SetValue("routingMode", newMode);
+            CoreManager.Instance.NotifyModeStateChanged();
             
             // Notify ServersPage if it is listening
             if (CoreManager.Instance.IsRunning)
@@ -79,6 +80,7 @@ namespace AnywhereWinUI.ViewModels
         private string _subTotal = "0G";
 
         private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcherQueue;
+        public bool IsPageActive { get; set; }
 
         public ObservableCollection<double> UploadTraffic { get; } = new();
         public ObservableCollection<double> DownloadTraffic { get; } = new();
@@ -98,12 +100,75 @@ namespace AnywhereWinUI.ViewModels
 
             CoreManager.Instance.RunningChanged += CoreManager_RunningChanged;
             CoreManager.Instance.TrafficUpdated += CoreManager_TrafficUpdated;
+            CoreManager.Instance.ActiveNodeChanged += CoreManager_ActiveNodeChanged;
+            CoreManager.Instance.ModeStateChanged += CoreManager_ModeStateChanged;
 
             UpdateNodeInfo();
         }
 
+        private void CoreManager_ActiveNodeChanged(object? sender, EventArgs e)
+        {
+            if (!MainWindow.IsVisibleToUser) return;
+            _dispatcherQueue?.TryEnqueue(UpdateNodeInfo);
+        }
+
+        private void CoreManager_ModeStateChanged(object? sender, EventArgs e)
+        {
+            _dispatcherQueue?.TryEnqueue(() =>
+            {
+                int targetRouteIdx = GetInitialRoutingModeIndex();
+                if (_selectedModeIndex != targetRouteIdx)
+                {
+                    _selectedModeIndex = targetRouteIdx;
+                    OnPropertyChanged(nameof(SelectedModeIndex));
+                }
+
+                int targetProxyIdx = AppSession.Instance.ProxyModeIndex;
+                if (_proxyModeIndex != targetProxyIdx)
+                {
+                    _proxyModeIndex = targetProxyIdx;
+                    OnPropertyChanged(nameof(ProxyModeIndex));
+                }
+            });
+        }
+
+        public void SyncLatestStateOnActivate()
+        {
+            bool running = CoreManager.Instance.IsRunning;
+            IsCoreRunning = running;
+            CoreStatusText = running ? L.Common_Connected : L.Common_Disconnected;
+
+            int targetRouteIdx = GetInitialRoutingModeIndex();
+            if (_selectedModeIndex != targetRouteIdx)
+            {
+                _selectedModeIndex = targetRouteIdx;
+                OnPropertyChanged(nameof(SelectedModeIndex));
+            }
+
+            int targetProxyIdx = AppSession.Instance.ProxyModeIndex;
+            if (_proxyModeIndex != targetProxyIdx)
+            {
+                _proxyModeIndex = targetProxyIdx;
+                OnPropertyChanged(nameof(ProxyModeIndex));
+            }
+
+            UpdateNodeInfo();
+            if (running)
+            {
+                var latest = CoreManager.Instance.LatestTrafficStats;
+                DownloadSpeed = FormatBytes(latest.DownSpeed) + "/s";
+                UploadSpeed = FormatBytes(latest.UpSpeed) + "/s";
+            }
+            else
+            {
+                UploadSpeed = "0.0 KB/s";
+                DownloadSpeed = "0.0 KB/s";
+            }
+        }
+
         private void CoreManager_RunningChanged(object? sender, bool isRunning)
         {
+            if (!MainWindow.IsVisibleToUser) return;
             _dispatcherQueue.TryEnqueue(() =>
             {
                 IsCoreRunning = isRunning;
@@ -122,8 +187,12 @@ namespace AnywhereWinUI.ViewModels
 
         private void CoreManager_TrafficUpdated(object? sender, (long Down, long Up, long DownSpeed, long UpSpeed) e)
         {
+            if (!IsPageActive || !MainWindow.IsVisibleToUser)
+                return;
+
             _dispatcherQueue.TryEnqueue(() =>
             {
+                if (!IsPageActive || !MainWindow.IsVisibleToUser) return;
                 DownloadSpeed = FormatBytes(e.DownSpeed) + "/s";
                 UploadSpeed = FormatBytes(e.UpSpeed) + "/s";
 
@@ -151,7 +220,15 @@ namespace AnywhereWinUI.ViewModels
 
         private void UpdateNodeInfo()
         {
-            var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+            if (AppSession.Instance.IsAutoNodeSelect)
+            {
+                CurrentNodeName = $"{L.TrayPanel_AutoTitle} ({L.TrayPanel_AutoSubtitle})";
+                CurrentLatency = "- ms";
+                CurrentIp = "-";
+                return;
+            }
+
+            var node = NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId);
             if (node != null)
             {
                 CurrentNodeName = node.Name;
@@ -209,6 +286,7 @@ namespace AnywhereWinUI.ViewModels
                 AppSession.Instance.ProxyModeIndex = value;
                 LocalSettingsHelper.SetValue("proxyModeIndex", value);
                 LocalSettingsHelper.SetValue("enableTunMode", false);
+                CoreManager.Instance.NotifyModeStateChanged();
                 _ = TriggerCoreRestartIfNeeded();
             }
         }
@@ -300,6 +378,7 @@ namespace AnywhereWinUI.ViewModels
                 AppSession.Instance.ProxyModeIndex = targetModeIndex;
                 LocalSettingsHelper.SetValue("proxyModeIndex", targetModeIndex);
                 LocalSettingsHelper.SetValue("enableTunMode", true);
+                CoreManager.Instance.NotifyModeStateChanged();
                 _ = TriggerCoreRestartIfNeeded();
             }
         }
@@ -309,9 +388,8 @@ namespace AnywhereWinUI.ViewModels
             if (CoreManager.Instance.IsRunning)
             {
                 CoreManager.Instance.AppendLog("[系统] 检测到代理模式更新，正在自动重启代理引擎...");
-                var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                var node = NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId);
                 string realConfig = node != null ? await ConfigBuilder.BuildAsync(node) : await ConfigBuilder.BuildAsync();
-                await CoreManager.Instance.StopAsync();
                 await CoreManager.Instance.StartAsync(realConfig);
             }
         }
@@ -326,13 +404,17 @@ namespace AnywhereWinUI.ViewModels
             else
             {
                 // Select default node if none selected
-                if (string.IsNullOrEmpty(NodesManager.Instance.SelectedNodeId) && NodesManager.Instance.Nodes.Count > 0)
+                if (string.IsNullOrEmpty(NodesManager.Instance.SelectedNodeId))
                 {
-                    NodesManager.Instance.SelectedNodeId = NodesManager.Instance.Nodes[0].Id;
-                    NodesManager.Instance.Save();
+                    var snap = NodesManager.Instance.GetNodesSnapshot();
+                    if (snap.Count > 0)
+                    {
+                        NodesManager.Instance.SelectedNodeId = snap[0].Id;
+                        NodesManager.Instance.Save();
+                    }
                 }
 
-                var node = NodesManager.Instance.Nodes.Find(n => n.Id == NodesManager.Instance.SelectedNodeId);
+                var node = NodesManager.Instance.FindNode(NodesManager.Instance.SelectedNodeId);
 
                 if ((AppSession.Instance.EnableTunMode && !CustomConfigService.IsCustomNode(node) && !AdminHelper.IsAdministrator()) ||
                     CustomConfigService.RequiresTunAdmin(node))
@@ -368,10 +450,13 @@ namespace AnywhereWinUI.ViewModels
                 bool success = await CoreManager.Instance.StartAsync(config);
                 if (!success)
                 {
+                    string errDetail = CoreManager.Instance.LastError;
                     var dialog = new Microsoft.UI.Xaml.Controls.ContentDialog
                     {
                         Title = L.Core_StartFailedTitle,
-                        Content = L.Core_StartFailedDashboard,
+                        Content = !string.IsNullOrWhiteSpace(errDetail)
+                            ? string.Format(L.Core_StartFailedWithError, errDetail)
+                            : L.Core_StartFailedDashboard,
                         CloseButtonText = L.Dialog_OK,
                         XamlRoot = MainWindow.Instance?.Content.XamlRoot
                     };
@@ -390,6 +475,8 @@ namespace AnywhereWinUI.ViewModels
         {
             CoreManager.Instance.RunningChanged -= CoreManager_RunningChanged;
             CoreManager.Instance.TrafficUpdated -= CoreManager_TrafficUpdated;
+            CoreManager.Instance.ActiveNodeChanged -= CoreManager_ActiveNodeChanged;
+            CoreManager.Instance.ModeStateChanged -= CoreManager_ModeStateChanged;
         }
     }
 }

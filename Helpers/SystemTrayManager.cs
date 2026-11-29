@@ -27,14 +27,21 @@ namespace AnywhereWinUI.Helpers
         public const string ShowMainWindowMessageName = "SwellProxy_ShowMainWindow";
 
         private const uint WM_ACTIVATE = 0x0006;
+        private const uint WM_QUERYENDSESSION = 0x0011;
+        private const uint WM_ENDSESSION = 0x0016;
         private const uint WM_SETTINGCHANGE = 0x001A;
         private const uint WM_GETMINMAXINFO = 0x0024;
         private const uint WM_DISPLAYCHANGE = 0x007E;
+        private const uint WM_MOUSEMOVE = 0x0200;
         private const uint WM_LBUTTONUP = 0x0202;
         private const uint WM_LBUTTONDBLCLK = 0x0203;
         private const uint WM_RBUTTONUP = 0x0205;
+        private const uint WM_POWERBROADCAST = 0x0218;
         private const uint WM_DPICHANGED = 0x02E0;
         private const uint WM_TRAYCALLBACK = 0x8000 + 0x42; // WM_APP + 0x42
+
+        private const uint PBT_APMRESUMESUSPEND = 0x0007;
+        private const uint PBT_APMRESUMEAUTOMATIC = 0x0012;
 
         private const uint WS_POPUP = 0x80000000;
         private const uint WS_EX_TOOLWINDOW = 0x00000080;
@@ -65,19 +72,30 @@ namespace AnywhereWinUI.Helpers
         private readonly DispatcherQueue _dispatcherQueue;
         private readonly Action _onOpenRequested;
         private readonly Func<FlyoutBase> _contextMenuFactory;
+        private readonly Func<FlyoutBase?>? _leftClickPanelFactory;
+        private readonly Func<string?>? _dynamicTooltipProvider;
+        private readonly Action? _onFlyoutIdleReclaim;
 
         // Pinned delegate reference tied to this manager's lifetime so GC never collects WndProc
         private readonly WndProcDelegate _wndProcDelegate;
         private readonly string _windowClassName;
         private readonly uint _wmTaskbarCreated;
         private readonly uint _wmShowMainWindow;
-        private readonly DispatcherQueueTimer _watchdogTimer;
+        private DispatcherQueueTimer? _bootRetryTimer;
+        private DispatcherQueueTimer? _idleReclaimTimer;
+        private long _ignoreNextLButtonUpUntilTick;
+        private long _lastHoverTooltipTick;
+        private long _lastPowerResumeTick;
 
         private IntPtr _hwnd;
         private IntPtr _activeIcon;
         private IntPtr _inactiveIcon;
+        private bool _ownsActiveIcon;
+        private bool _ownsInactiveIcon;
         private int _loadedIconWidth;
         private int _loadedIconHeight;
+        private bool _loadedTaskbarLightTheme;
+        private string? _customTooltip;
         private bool _isActive;
         private bool _isAdded;
         private bool _disposed;
@@ -93,12 +111,18 @@ namespace AnywhereWinUI.Helpers
             DispatcherQueue dispatcherQueue,
             bool initialActiveState,
             Action onOpenRequested,
-            Func<FlyoutBase> contextMenuFactory)
+            Func<FlyoutBase> contextMenuFactory,
+            Func<string?>? dynamicTooltipProvider = null,
+            Func<FlyoutBase?>? leftClickPanelFactory = null,
+            Action? onFlyoutIdleReclaim = null)
         {
             _dispatcherQueue = dispatcherQueue ?? throw new ArgumentNullException(nameof(dispatcherQueue));
             _isActive = initialActiveState;
             _onOpenRequested = onOpenRequested ?? throw new ArgumentNullException(nameof(onOpenRequested));
             _contextMenuFactory = contextMenuFactory ?? throw new ArgumentNullException(nameof(contextMenuFactory));
+            _dynamicTooltipProvider = dynamicTooltipProvider;
+            _leftClickPanelFactory = leftClickPanelFactory;
+            _onFlyoutIdleReclaim = onFlyoutIdleReclaim;
 
             _wndProcDelegate = WndProc;
             _windowClassName = $"SwellProxyTrayWnd_{Environment.ProcessId}";
@@ -108,22 +132,73 @@ namespace AnywhereWinUI.Helpers
             CreateHiddenTopLevelWindow();
             LoadIcons();
             AddOrUpdateTrayIcon();
-            InitializeFlyoutHostWindow();
 
-            // Self-healing watchdog: verifies every 10s that Explorer still holds our tray icon
-            // (covers boot autostart before Explorer tray init, Win10 silent notification area resets, etc.)
-            _watchdogTimer = _dispatcherQueue.CreateTimer();
-            _watchdogTimer.Interval = TimeSpan.FromSeconds(10);
-            _watchdogTimer.IsRepeating = true;
-            _watchdogTimer.Tick += (_, _) => EnsureVisible();
-            _watchdogTimer.Start();
+            // NOTE: _flyoutHostWindow is lazily created on first right-click in ShowWinUIFlyout()
+            // so we never pay the memory cost (~6MB SwapChain/XamlRoot) during boot/tray hibernation!
+
+            // Only run a boot retry timer if Explorer's notification area wasn't ready yet at login;
+            // once _isAdded == true, stop the timer completely (TaskbarCreated handles Explorer restarts)
+            // so zero periodic UI-thread timers wake up the process during tray hibernation!
+            if (!_isAdded)
+            {
+                _bootRetryTimer = _dispatcherQueue.CreateTimer();
+                _bootRetryTimer.Interval = TimeSpan.FromSeconds(3);
+                _bootRetryTimer.IsRepeating = true;
+                _bootRetryTimer.Tick += (_, _) =>
+                {
+                    EnsureVisible();
+                    if (_isAdded && _bootRetryTimer != null)
+                    {
+                        _bootRetryTimer.Stop();
+                        _bootRetryTimer = null;
+                    }
+                };
+                _bootRetryTimer.Start();
+            }
         }
 
         public void SetActiveState(bool isActive)
         {
             if (_disposed) return;
             _isActive = isActive;
+            if (!isActive)
+            {
+                _customTooltip = null;
+            }
             AddOrUpdateTrayIcon();
+        }
+
+        /// <summary>
+        /// Updates the tray icon hover tooltip text (e.g. live upload/download speed &amp; active node)
+        /// without flickering the icon. Pass null to revert to the default status tooltip.
+        /// </summary>
+        public void UpdateTooltip(string? tooltip)
+        {
+            if (_disposed || _hwnd == IntPtr.Zero || !_isAdded) return;
+
+            string? normalized = string.IsNullOrWhiteSpace(tooltip)
+                ? null
+                : (tooltip.Length > 127 ? tooltip[..127] : tooltip);
+
+            if (string.Equals(_customTooltip, normalized, StringComparison.Ordinal))
+                return;
+
+            _customTooltip = normalized;
+
+            string effective = _customTooltip ?? (_isActive ? L.Tray_ConnectedTooltip : L.Tray_DisconnectedTooltip);
+            if (effective.Length > 127) effective = effective[..127];
+
+            var nid = new NOTIFYICONDATAW
+            {
+                cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
+                hWnd = _hwnd,
+                uID = TRAY_ICON_ID,
+                uFlags = NIF_TIP,
+                szTip = effective,
+                szInfo = string.Empty,
+                szInfoTitle = string.Empty
+            };
+            Shell_NotifyIconW(NIM_MODIFY, ref nid);
         }
 
         public void EnsureVisible()
@@ -264,29 +339,149 @@ namespace AnywhereWinUI.Helpers
         {
             int cx = Math.Max(16, GetSystemMetrics(SM_CXSMICON));
             int cy = Math.Max(16, GetSystemMetrics(SM_CYSMICON));
+            bool lightTaskbar = IsTaskbarLightTheme();
 
-            IntPtr newActive = LoadSingleIcon("output.ico", cx, cy);
-            IntPtr newInactive = LoadSingleIcon("output_grey.ico", cx, cy);
+            (IntPtr newActive, bool ownsActive) = LoadSingleIcon("output.ico", cx, cy);
+            (IntPtr newInactive, bool ownsInactive) = LoadAdaptiveInactiveIcon(newActive, cx, cy, lightTaskbar);
 
             IntPtr oldActive = _activeIcon;
             IntPtr oldInactive = _inactiveIcon;
+            bool ownedOldActive = _ownsActiveIcon;
+            bool ownedOldInactive = _ownsInactiveIcon;
 
             _activeIcon = newActive;
             _inactiveIcon = newInactive;
+            _ownsActiveIcon = ownsActive;
+            _ownsInactiveIcon = ownsInactive;
             _loadedIconWidth = cx;
             _loadedIconHeight = cy;
+            _loadedTaskbarLightTheme = lightTaskbar;
 
-            if (oldActive != IntPtr.Zero && oldActive != _activeIcon)
+            if (ownedOldActive && oldActive != IntPtr.Zero && oldActive != _activeIcon)
             {
                 DestroyIcon(oldActive);
             }
-            if (oldInactive != IntPtr.Zero && oldInactive != _inactiveIcon)
+            if (ownedOldInactive && oldInactive != IntPtr.Zero && oldInactive != _inactiveIcon)
             {
                 DestroyIcon(oldInactive);
             }
         }
 
-        private static IntPtr LoadSingleIcon(string fileName, int cx, int cy)
+        private static bool IsTaskbarLightTheme()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                    writable: false);
+                if (key?.GetValue("SystemUsesLightTheme") is int v)
+                {
+                    return v != 0;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static unsafe (IntPtr Handle, bool Owned) LoadAdaptiveInactiveIcon(IntPtr activeIcon, int cx, int cy, bool lightTaskbar)
+        {
+            // Render a crisp monochrome-grey HICON from the active icon's alpha mask tuned to taskbar contrast:
+            // dark slate on Light taskbar, silver-grey on Dark taskbar — never invisible on either!
+            if (activeIcon != IntPtr.Zero)
+            {
+                IntPtr screenDc = GetDC(IntPtr.Zero);
+                if (screenDc != IntPtr.Zero)
+                {
+                    try
+                    {
+                        var bmi = new BITMAPINFOHEADER
+                        {
+                            biSize = (uint)sizeof(BITMAPINFOHEADER),
+                            biWidth = cx,
+                            biHeight = -cy, // top-down 32bpp ARGB
+                            biPlanes = 1,
+                            biBitCount = 32,
+                            biCompression = 0
+                        };
+
+                        IntPtr colorDib = CreateDIBSection(screenDc, ref bmi, 0, out IntPtr bits, IntPtr.Zero, 0);
+                        if (colorDib != IntPtr.Zero && bits != IntPtr.Zero)
+                        {
+                            IntPtr memDc = CreateCompatibleDC(screenDc);
+                            IntPtr maskBmp = CreateBitmap(cx, cy, 1, 1, IntPtr.Zero);
+                            try
+                            {
+                                if (memDc != IntPtr.Zero && maskBmp != IntPtr.Zero)
+                                {
+                                    IntPtr oldBmp = SelectObject(memDc, colorDib);
+                                    // DI_NORMAL = 0x0003
+                                    bool drawn = DrawIconEx(memDc, 0, 0, activeIcon, cx, cy, 0, IntPtr.Zero, 0x0003);
+                                    SelectObject(memDc, oldBmp);
+
+                                    if (drawn)
+                                    {
+                                        byte targetTone = lightTaskbar ? (byte)86 : (byte)184;
+                                        uint* px = (uint*)bits;
+                                        int total = cx * cy;
+                                        bool anyVisible = false;
+                                        for (int i = 0; i < total; i++)
+                                        {
+                                            uint argb = px[i];
+                                            uint a = (argb >> 24) & 0xFF;
+                                            if (a == 0)
+                                            {
+                                                px[i] = 0;
+                                                continue;
+                                            }
+                                            anyVisible = true;
+                                            uint r = (argb >> 16) & 0xFF;
+                                            uint g = (argb >> 8) & 0xFF;
+                                            uint b = argb & 0xFF;
+                                            // Unpremultiply slightly to preserve edge shading, then blend with targetTone
+                                            uint lum = (r * 77 + g * 150 + b * 29) >> 8;
+                                            uint shaded = ((lum * 35 + (uint)targetTone * 65) / 100);
+                                            // Premultiply back for Win32 32bpp alpha icon
+                                            uint pm = (shaded * a) / 255;
+                                            px[i] = (a << 24) | (pm << 16) | (pm << 8) | pm;
+                                        }
+
+                                        if (anyVisible)
+                                        {
+                                            var ii = new ICONINFO
+                                            {
+                                                fIcon = true,
+                                                hbmMask = maskBmp,
+                                                hbmColor = colorDib
+                                            };
+                                            IntPtr generated = CreateIconIndirect(ref ii);
+                                            if (generated != IntPtr.Zero)
+                                            {
+                                                return (generated, true);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                if (maskBmp != IntPtr.Zero) DeleteObject(maskBmp);
+                                if (memDc != IntPtr.Zero) DeleteDC(memDc);
+                                DeleteObject(colorDib);
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        ReleaseDC(IntPtr.Zero, screenDc);
+                    }
+                }
+            }
+
+            return LoadSingleIcon("output_grey.ico", cx, cy);
+        }
+
+        private static (IntPtr Handle, bool Owned) LoadSingleIcon(string fileName, int cx, int cy)
         {
             string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", fileName);
             if (File.Exists(iconPath))
@@ -294,18 +489,21 @@ namespace AnywhereWinUI.Helpers
                 IntPtr hIcon = LoadImageW(IntPtr.Zero, iconPath, IMAGE_ICON, cx, cy, LR_LOADFROMFILE);
                 if (hIcon != IntPtr.Zero)
                 {
-                    return hIcon;
+                    return (hIcon, true);
                 }
             }
 
-            return LoadIconW(IntPtr.Zero, (IntPtr)IDI_APPLICATION);
+            return (LoadIconW(IntPtr.Zero, (IntPtr)IDI_APPLICATION), false);
         }
 
         private void ReloadIconsIfMetricsChanged()
         {
             int cx = Math.Max(16, GetSystemMetrics(SM_CXSMICON));
             int cy = Math.Max(16, GetSystemMetrics(SM_CYSMICON));
-            if (cx != _loadedIconWidth || cy != _loadedIconHeight || _activeIcon == IntPtr.Zero || _inactiveIcon == IntPtr.Zero)
+            bool lightTaskbar = IsTaskbarLightTheme();
+            if (cx != _loadedIconWidth || cy != _loadedIconHeight ||
+                lightTaskbar != _loadedTaskbarLightTheme ||
+                _activeIcon == IntPtr.Zero || _inactiveIcon == IntPtr.Zero)
             {
                 LoadIcons();
             }
@@ -319,7 +517,8 @@ namespace AnywhereWinUI.Helpers
                 iconHandle = LoadIconW(IntPtr.Zero, (IntPtr)IDI_APPLICATION);
             }
 
-            string tooltip = _isActive ? L.Tray_ConnectedTooltip : L.Tray_DisconnectedTooltip;
+            string tooltip = _customTooltip ?? (_isActive ? L.Tray_ConnectedTooltip : L.Tray_DisconnectedTooltip);
+            if (tooltip.Length > 127) tooltip = tooltip[..127];
 
             return new NOTIFYICONDATAW
             {
@@ -374,8 +573,20 @@ namespace AnywhereWinUI.Helpers
                     uint trayEvent = (uint)(lParam.ToInt64() & 0xFFFF);
                     switch (trayEvent)
                     {
-                        case WM_LBUTTONUP:
+                        case WM_MOUSEMOVE:
+                            if (_dynamicTooltipProvider != null)
+                            {
+                                long nowTick = Environment.TickCount64;
+                                if (nowTick - _lastHoverTooltipTick >= 1000)
+                                {
+                                    _lastHoverTooltipTick = nowTick;
+                                    try { UpdateTooltip(_dynamicTooltipProvider()); } catch { }
+                                }
+                            }
+                            return IntPtr.Zero;
+
                         case WM_LBUTTONDBLCLK:
+                            _ignoreNextLButtonUpUntilTick = Environment.TickCount64 + 360;
                             _dispatcherQueue.TryEnqueue(() =>
                             {
                                 CloseFlyout();
@@ -383,9 +594,42 @@ namespace AnywhereWinUI.Helpers
                             });
                             return IntPtr.Zero;
 
+                        case WM_LBUTTONUP:
+                            if (Environment.TickCount64 < _ignoreNextLButtonUpUntilTick)
+                            {
+                                _ignoreNextLButtonUpUntilTick = 0;
+                                return IntPtr.Zero;
+                            }
+
+                            if (_leftClickPanelFactory == null)
+                            {
+                                _dispatcherQueue.TryEnqueue(() =>
+                                {
+                                    CloseFlyout();
+                                    _onOpenRequested();
+                                });
+                                return IntPtr.Zero;
+                            }
+
+                            var leftTargetRect = GetTrayAnchorRect();
+                            _dispatcherQueue.TryEnqueue(() =>
+                            {
+                                if (_currentFlyout != null && _currentFlyout.IsOpen)
+                                {
+                                    CloseFlyout();
+                                    return;
+                                }
+
+                                ShowWinUIFlyout(leftTargetRect, isLeftPanel: true);
+                            });
+                            return IntPtr.Zero;
+
                         case WM_RBUTTONUP:
                             var targetRect = GetTrayAnchorRect();
-                            _dispatcherQueue.TryEnqueue(() => ShowWinUIFlyout(targetRect));
+                            _dispatcherQueue.TryEnqueue(() =>
+                            {
+                                ShowWinUIFlyout(targetRect, isLeftPanel: false);
+                            });
                             return IntPtr.Zero;
                     }
                 }
@@ -407,6 +651,30 @@ namespace AnywhereWinUI.Helpers
                 {
                     ReloadIconsIfMetricsChanged();
                     AddOrUpdateTrayIcon();
+                }
+                else if (msg == WM_POWERBROADCAST)
+                {
+                    uint powerEvent = (uint)(wParam.ToInt64() & 0xFFFF);
+                    if (powerEvent == PBT_APMRESUMEAUTOMATIC || powerEvent == PBT_APMRESUMESUSPEND)
+                    {
+                        long nowTick = Environment.TickCount64;
+                        if (nowTick - _lastPowerResumeTick >= 4000)
+                        {
+                            _lastPowerResumeTick = nowTick;
+                            _ = AnywhereWinUI.Services.CoreManager.Instance.HandleSystemResumeAsync();
+                        }
+                    }
+                }
+                else if (msg == WM_QUERYENDSESSION)
+                {
+                    // Clean up owned system proxy settings BEFORE Windows terminates user processes on shutdown/reboot
+                    try { AnywhereWinUI.Services.SystemProxyManager.DisableProxyIfOwned(); } catch { }
+                    return new IntPtr(1);
+                }
+                else if (msg == WM_ENDSESSION && wParam != IntPtr.Zero)
+                {
+                    try { AnywhereWinUI.Services.SystemProxyManager.DisableProxyIfOwned(); } catch { }
+                    return IntPtr.Zero;
                 }
             }
 
@@ -438,9 +706,19 @@ namespace AnywhereWinUI.Helpers
             };
         }
 
-        private void ShowWinUIFlyout(RECT targetRect)
+        private void ShowWinUIFlyout(RECT targetRect, bool isLeftPanel = false)
         {
             if (_disposed) return;
+
+            var flyout = isLeftPanel
+                ? _leftClickPanelFactory?.Invoke()
+                : _contextMenuFactory();
+            if (flyout == null) return;
+
+            _idleReclaimTimer?.Stop();
+
+            // Lift GUI EcoQoS briefly while the user interacts with the tray flyout
+            ProcessPowerHelper.SetGuiHibernationMode(false);
 
             if (_flyoutHostWindow == null || _flyoutHostRoot == null)
             {
@@ -448,18 +726,18 @@ namespace AnywhereWinUI.Helpers
                 if (_flyoutHostWindow == null || _flyoutHostRoot == null) return;
             }
 
-            CloseFlyout();
+            CloseFlyout(scheduleReclaim: false);
 
-            var flyout = _contextMenuFactory();
-            if (flyout == null) return;
-
-            // Sync WinUI 3 MenuFlyout theme with main window (Light / Dark / System)
+            // Sync WinUI 3 Flyout theme with main window (Light / Dark / System)
             var activeTheme = MainWindow.Instance?.GetActiveTheme() ?? ElementTheme.Default;
             _flyoutHostRoot.RequestedTheme = activeTheme;
 
             flyout.ShouldConstrainToRootBounds = false;
             _currentFlyout = flyout;
-            _flyoutHostRoot.ContextFlyout = flyout;
+            if (!isLeftPanel)
+            {
+                _flyoutHostRoot.ContextFlyout = flyout;
+            }
 
             var displayArea = DisplayArea.GetFromPoint(
                 new PointInt32(targetRect.Left, targetRect.Top),
@@ -487,11 +765,16 @@ namespace AnywhereWinUI.Helpers
                 double h = Math.Max(0, (targetRect.Bottom - targetRect.Top) / scale);
 
                 flyout.Closed += CurrentFlyout_Closed;
-                flyout.ShowAt(_flyoutHostRoot, new FlyoutShowOptions
+                var showOpts = new FlyoutShowOptions
                 {
-                    Position = new Point(0, 0),
+                    Position = new Point(w / 2.0, 0),
                     ExclusionRect = new Rect(0, 0, w, h)
-                });
+                };
+                if (isLeftPanel)
+                {
+                    showOpts.Placement = FlyoutPlacementMode.Top;
+                }
+                flyout.ShowAt(_flyoutHostRoot, showOpts);
             }
 
             if (_flyoutHostRoot.XamlRoot != null)
@@ -522,14 +805,28 @@ namespace AnywhereWinUI.Helpers
                 }
             }
 
+            if (_flyoutHostRoot != null)
+            {
+                try { _flyoutHostRoot.ContextFlyout = null; } catch { }
+            }
+
             if (!_disposed && _flyoutHostWindow != null)
             {
                 try { WindowExtensions.Hide(_flyoutHostWindow); } catch { }
             }
+
+            if (!_disposed)
+            {
+                ScheduleIdleFlyoutReclaim();
+            }
         }
 
-        public void CloseFlyout()
+        public void CloseFlyout() => CloseFlyout(scheduleReclaim: true);
+
+        private void CloseFlyout(bool scheduleReclaim)
         {
+            bool hadOpenFlyout = _currentFlyout != null || _flyoutHostWindow != null;
+
             if (_currentFlyout != null)
             {
                 var flyout = _currentFlyout;
@@ -545,31 +842,47 @@ namespace AnywhereWinUI.Helpers
                 catch { }
             }
 
+            if (_flyoutHostRoot != null)
+            {
+                try { _flyoutHostRoot.ContextFlyout = null; } catch { }
+            }
+
             if (_flyoutHostWindow != null)
             {
                 try { WindowExtensions.Hide(_flyoutHostWindow); } catch { }
             }
+
+            if (scheduleReclaim && hadOpenFlyout && !_disposed)
+            {
+                ScheduleIdleFlyoutReclaim();
+            }
         }
 
-        public void Dispose()
+        private void ScheduleIdleFlyoutReclaim()
         {
             if (_disposed) return;
-            _disposed = true;
 
-            try { _watchdogTimer.Stop(); } catch { }
-
-            try
+            if (_idleReclaimTimer == null)
             {
-                if (_currentFlyout != null)
+                _idleReclaimTimer = _dispatcherQueue.CreateTimer();
+                _idleReclaimTimer.Interval = TimeSpan.FromMilliseconds(350);
+                _idleReclaimTimer.IsRepeating = false;
+                _idleReclaimTimer.Tick += (_, _) =>
                 {
-                    _currentFlyout.Closed -= CurrentFlyout_Closed;
-                    if (_currentFlyout.IsOpen)
-                        _currentFlyout.Hide();
-                    _currentFlyout = null;
-                }
-            }
-            catch { }
+                    if (_disposed) return;
+                    if (_currentFlyout != null && _currentFlyout.IsOpen) return;
 
+                    DestroyFlyoutHostWindow();
+                    try { _onFlyoutIdleReclaim?.Invoke(); } catch { }
+                };
+            }
+
+            _idleReclaimTimer.Stop();
+            _idleReclaimTimer.Start();
+        }
+
+        private void DestroyFlyoutHostWindow()
+        {
             try
             {
                 if (_flyoutMessageMonitor != null)
@@ -583,12 +896,52 @@ namespace AnywhereWinUI.Helpers
 
             try
             {
-                _flyoutHostWindow?.Close();
+                if (_flyoutHostRoot != null)
+                {
+                    _flyoutHostRoot.ContextFlyout = null;
+                    _flyoutHostRoot.Children.Clear();
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (_flyoutHostWindow != null)
+                {
+                    _flyoutHostWindow.Content = null;
+                    _flyoutHostWindow.Close();
+                }
+            }
+            catch { }
+            finally
+            {
                 _flyoutHostWindow = null;
                 _flyoutHostRoot = null;
                 _flyoutHostHwnd = IntPtr.Zero;
             }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            try { _bootRetryTimer?.Stop(); _bootRetryTimer = null; } catch { }
+            try { _idleReclaimTimer?.Stop(); _idleReclaimTimer = null; } catch { }
+
+            try
+            {
+                if (_currentFlyout != null)
+                {
+                    _currentFlyout.Closed -= CurrentFlyout_Closed;
+                    if (_currentFlyout.IsOpen)
+                        _currentFlyout.Hide();
+                    _currentFlyout = null;
+                }
+            }
             catch { }
+
+            DestroyFlyoutHostWindow();
 
             if (_hwnd != IntPtr.Zero)
             {
@@ -615,13 +968,15 @@ namespace AnywhereWinUI.Helpers
 
             if (_activeIcon != IntPtr.Zero)
             {
-                DestroyIcon(_activeIcon);
+                if (_ownsActiveIcon) DestroyIcon(_activeIcon);
                 _activeIcon = IntPtr.Zero;
+                _ownsActiveIcon = false;
             }
             if (_inactiveIcon != IntPtr.Zero)
             {
-                DestroyIcon(_inactiveIcon);
+                if (_ownsInactiveIcon) DestroyIcon(_inactiveIcon);
                 _inactiveIcon = IntPtr.Zero;
+                _ownsInactiveIcon = false;
             }
         }
 
@@ -772,6 +1127,79 @@ namespace AnywhereWinUI.Helpers
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth;
+            public int biHeight;
+            public ushort biPlanes;
+            public ushort biBitCount;
+            public uint biCompression;
+            public uint biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public uint biClrUsed;
+            public uint biClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ICONINFO
+        {
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fIcon;
+            public uint xHotspot;
+            public uint yHotspot;
+            public IntPtr hbmMask;
+            public IntPtr hbmColor;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DrawIconEx(
+            IntPtr hdc,
+            int xLeft,
+            int yTop,
+            IntPtr hIcon,
+            int cxWidth,
+            int cyWidth,
+            uint istepIfAniCur,
+            IntPtr hbrFlickerFreeDraw,
+            uint diFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr CreateIconIndirect(ref ICONINFO piconinfo);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern IntPtr CreateDIBSection(
+            IntPtr hdc,
+            ref BITMAPINFOHEADER pbmi,
+            uint usage,
+            out IntPtr ppvBits,
+            IntPtr hSection,
+            uint offset);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern IntPtr CreateBitmap(int nWidth, int nHeight, uint nPlanes, uint nBitCount, IntPtr lpBits);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr ho);
 
         #endregion
     }
